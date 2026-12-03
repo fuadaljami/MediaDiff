@@ -1,5 +1,6 @@
 /target
 /vendor/
+/test_corpus/
 .cargo/config.toml
 *.log
 .DS_Store
