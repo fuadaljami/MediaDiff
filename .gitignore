@@ -1,0 +1,6 @@
+/target
+/vendor/
+.cargo/config.toml
+*.log
+.DS_Store
+Thumbs.db
