@@ -1,12 +1,14 @@
 //! Two-pass `eframe::wgpu` video rendering pipeline keyed by [`StreamId`].
 //!
 //! - **Pass 1 (`convert.wgsl`):** Runs in `CallbackTrait::prepare()` ONLY when
-//!   `(frame_generation_id, color_params_version)` changes. Uploads planar 8-bit (`R8Unorm`),
-//!   planar 10-bit (`R16Uint`), or `Rgba8Fallback` (`Rgba8Unorm`) planes and converts to
-//!   signal-referred unclamped `Rgba16Float` with normalized luma in `.a`.
+//!   `(frame_generation_id, color_params_version, color_override)` changes. Uploads planar 8-bit
+//!   (`R8Unorm`), planar 10-bit (`R16Uint`), or `Rgba8Fallback` (`Rgba8Unorm`) planes and converts
+//!   to signal-referred unclamped `Rgba16Float` with normalized luma in `.a`.
 //! - **Pass 2 (`compose.wgsl`):** Runs in `CallbackTrait::paint()` with strict `0x0` and
-//!   clamped `clip_rect_in_pixels()` guards, shared Rust coordinate affine, zoom-dependent
-//!   Nearest/Bilinear filtering, and clamped `srgb_to_linear` encoding for sRGB targets.
+//!   clamped `clip_rect_in_pixels()` guards, shared Rust dual-stream affine transforms,
+//!   all v0.1 comparison modes (Split Wipe, Side-by-Side, RGB Diff, Plane-True Luma Diff,
+//!   Onion Skin, A/B Flicker), OOB hatch pattern, explicit UV bounds checks, and clamped
+//!   `srgb_to_linear` encoding for sRGB targets.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -18,12 +20,14 @@ use eframe::wgpu;
 
 use crate::decoder::types::{DecodedFrame, FramePlanes};
 use crate::renderer::color::{
-    ColorOverride, ResolvedColorParams, chroma_siting_params, resolve_color_params,
+    ColorOverride, ResolvedColorParams, chroma_siting_params, resolve_color_params_for_frame,
 };
-use crate::renderer::transform::{ClampedRect, ViewportTransform, clamp_clip_rect};
+use crate::renderer::transform::{
+    ClampedRect, DualLayout, DualViewportTransform, FrameGeometry, ViewportTransform,
+    clamp_clip_rect,
+};
 
-/// Stream slot identifier. Keying GPU resources by `StreamId` from Milestone 2 lets
-/// Milestone 3 plug Stream B into the same renderer without architectural churn.
+/// Stream slot identifier.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum StreamId {
     A,
@@ -40,10 +44,106 @@ impl StreamId {
     }
 }
 
+/// User-facing v0.1 dual-video comparison mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CompareMode {
+    #[default]
+    SplitWipe,
+    SideBySide,
+    Diff,
+    LumaDiff,
+    OnionSkin,
+    Flicker,
+}
+
+impl CompareMode {
+    pub const ALL: [Self; 6] = [
+        Self::SplitWipe,
+        Self::SideBySide,
+        Self::Diff,
+        Self::LumaDiff,
+        Self::OnionSkin,
+        Self::Flicker,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::SplitWipe => "Split Wipe",
+            Self::SideBySide => "Side-by-Side",
+            Self::Diff => "RGB Diff",
+            Self::LumaDiff => "Luma Diff",
+            Self::OnionSkin => "Onion Skin",
+            Self::Flicker => "A/B Flicker",
+        }
+    }
+
+    #[inline]
+    pub const fn layout(self) -> DualLayout {
+        match self {
+            Self::SideBySide => DualLayout::SideBySide,
+            _ => DualLayout::Overlay,
+        }
+    }
+
+    #[inline]
+    pub const fn is_diff_mode(self) -> bool {
+        matches!(self, Self::Diff | Self::LumaDiff)
+    }
+
+    /// Modes that directly overlay/combine pixels from A and B and therefore warn on
+    /// resolution mismatch and render the OOB hatch when either stream is out of range.
+    #[inline]
+    pub const fn is_pixel_paired_mode(self) -> bool {
+        matches!(self, Self::Diff | Self::LumaDiff | Self::OnionSkin)
+    }
+}
+
+/// Concrete Pass 2 shader composition mode (`ComposeUniforms.mode`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u32)]
+pub enum ComposeShaderMode {
+    SingleA = 0,
+    SingleB = 1,
+    SplitWipe = 2,
+    SideBySide = 3,
+    Diff = 4,
+    LumaDiff = 5,
+    OnionSkin = 6,
+}
+
+impl ComposeShaderMode {
+    #[inline]
+    pub const fn is_diff_mode(self) -> bool {
+        matches!(self, Self::Diff | Self::LumaDiff)
+    }
+}
+
+/// Visualization style for `Diff` and `LumaDiff` modes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(u32)]
+pub enum DiffVisualMode {
+    #[default]
+    Standard = 0,
+    Binary = 1,
+    Heatmap = 2,
+}
+
+impl DiffVisualMode {
+    pub const ALL: [Self; 3] = [Self::Standard, Self::Binary, Self::Heatmap];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Standard => "Standard",
+            Self::Binary => "Binary",
+            Self::Heatmap => "Heatmap",
+        }
+    }
+}
+
 /// Texture filtering mode for Pass 2 composition.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SamplingMode {
-    /// Bilinear at <= 200% zoom, crisp Nearest above 200% zoom (`zoom > 2.0`).
+    /// Bilinear normally, crisp Nearest above 200% zoom (`zoom > 2.0`) and at `1x` in Diff modes.
     #[default]
     Auto,
     Nearest,
@@ -53,7 +153,7 @@ pub enum SamplingMode {
 impl SamplingMode {
     pub const fn label(self) -> &'static str {
         match self {
-            Self::Auto => "Auto (>200% Nearest)",
+            Self::Auto => "Auto (>200% / 1x Diff Nearest)",
             Self::Nearest => "Nearest",
             Self::Bilinear => "Bilinear",
         }
@@ -61,10 +161,50 @@ impl SamplingMode {
 
     #[inline]
     pub fn use_nearest(self, zoom: f64) -> bool {
+        self.use_nearest_for_mode(zoom, false)
+    }
+
+    #[inline]
+    pub fn use_nearest_for_mode(self, zoom: f64, is_diff_mode: bool) -> bool {
         match self {
-            Self::Auto => zoom > 2.0,
+            Self::Auto => zoom > 2.0 || (is_diff_mode && (zoom - 1.0).abs() < 1e-3),
             Self::Nearest => true,
             Self::Bilinear => false,
+        }
+    }
+}
+
+/// Parameters controlling Pass 2 dual-stream composition.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ComposeParams {
+    pub mode: ComposeShaderMode,
+    pub diff_vis_mode: DiffVisualMode,
+    pub sampling: SamplingMode,
+    /// Normalized `[0.0..=1.0]` split position in viewport space for `SplitWipe`.
+    pub split_pos: f32,
+    pub diff_boost: f32,
+    /// Normalized `[0.0..=1.0]` threshold below which deltas clamp to `0`.
+    pub diff_threshold: f32,
+    /// Onion Skin blend factor (`0.0` = all A, `1.0` = all B).
+    pub onion_opacity: f32,
+    pub a_out_of_bounds: bool,
+    pub b_out_of_bounds: bool,
+    pub bg_color: [f32; 4],
+}
+
+impl Default for ComposeParams {
+    fn default() -> Self {
+        Self {
+            mode: ComposeShaderMode::SingleA,
+            diff_vis_mode: DiffVisualMode::Standard,
+            sampling: SamplingMode::Auto,
+            split_pos: 0.5,
+            diff_boost: 1.0,
+            diff_threshold: 0.0,
+            onion_opacity: 0.5,
+            a_out_of_bounds: false,
+            b_out_of_bounds: false,
+            bg_color: [0.09, 0.095, 0.11, 1.0],
         }
     }
 }
@@ -80,17 +220,38 @@ pub struct ConvertUniforms {
     pub dims: [u32; 4],
 }
 
-/// GPU uniform layout for `compose.wgsl` (64 bytes, 16-byte aligned).
+/// GPU uniform layout for `compose.wgsl` (144 bytes, 16-byte aligned).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
 pub struct ComposeUniforms {
     pub viewport_origin_px: [f32; 2],
-    pub uv_origin: [f32; 2],
-    pub uv_row0: [f32; 2],
-    pub uv_row1: [f32; 2],
-    pub tex_size: [f32; 2],
+    pub viewport_size_px: [f32; 2],
+
+    pub uv_origin_a: [f32; 2],
+    pub uv_row0_a: [f32; 2],
+    pub uv_row1_a: [f32; 2],
+    pub tex_size_a: [f32; 2],
+
+    pub uv_origin_b: [f32; 2],
+    pub uv_row0_b: [f32; 2],
+    pub uv_row1_b: [f32; 2],
+    pub tex_size_b: [f32; 2],
+
+    pub mode: u32,
+    pub diff_vis_mode: u32,
     pub target_is_srgb: u32,
     pub use_nearest: u32,
+
+    pub split_pos_px: f32,
+    pub diff_boost: f32,
+    pub diff_threshold: f32,
+    pub onion_opacity: f32,
+
+    pub oob_mask: u32,
+    pub has_a: u32,
+    pub has_b: u32,
+    pub _pad: u32,
+
     pub bg_color: [f32; 4],
 }
 
@@ -132,16 +293,15 @@ struct StreamGpuState {
     converted_view: wgpu::TextureView,
     convert_uniform_buf: wgpu::Buffer,
     convert_bind_group: wgpu::BindGroup,
-    compose_uniform_buf: wgpu::Buffer,
-    compose_bind_group: wgpu::BindGroup,
     last_generation_id: u64,
     last_color_params_version: u64,
+    last_color_override: ColorOverride,
     coded_width: u32,
     coded_height: u32,
 }
 
-/// Versioned per-stream color override state whose `version` participates in
-/// Pass 1's `(frame_generation_id, color_params_version)` cache key.
+/// Versioned per-stream color override state whose `(override_cfg, version)` participates in
+/// Pass 1's `(frame_generation_id, color_params_version, color_override)` cache key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct StreamColorConfig {
     pub override_cfg: ColorOverride,
@@ -163,6 +323,11 @@ pub struct RendererResources {
     compose_pipelines: HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
     linear_sampler: wgpu::Sampler,
 
+    _dummy_converted_tex: wgpu::Texture,
+    dummy_converted_view: wgpu::TextureView,
+    compose_uniform_buf: wgpu::Buffer,
+    compose_bind_group: wgpu::BindGroup,
+
     streams: [Option<StreamGpuState>; 2],
     last_errors: [Option<String>; 2],
     pass1_runs: [u64; 2],
@@ -170,7 +335,7 @@ pub struct RendererResources {
 }
 
 impl RendererResources {
-    /// Creates Pass 1 pipelines, Pass 2 shader/layouts, and samplers on `device`.
+    /// Creates Pass 1 pipelines, Pass 2 dual-stream shader/layouts, dummy texture, and samplers.
     pub fn new(device: &wgpu::Device) -> Self {
         let convert_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("mediadiff_convert_shader"),
@@ -238,8 +403,9 @@ impl RendererResources {
             entries: &[
                 uniform_entry,
                 texture_entry(1, wgpu::TextureSampleType::Float { filterable: true }),
+                texture_entry(2, wgpu::TextureSampleType::Float { filterable: true }),
                 wgpu::BindGroupLayoutEntry {
-                    binding: 2,
+                    binding: 3,
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                     count: None,
@@ -265,6 +431,39 @@ impl RendererResources {
             ..Default::default()
         });
 
+        let dummy_converted_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("mediadiff_dummy_rgba16f"),
+            size: wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba16Float,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let dummy_converted_view =
+            dummy_converted_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+        let compose_uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("mediadiff_compose_uniforms"),
+            size: std::mem::size_of::<ComposeUniforms>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        let compose_bind_group = create_compose_bind_group(
+            device,
+            &compose_bgl,
+            &compose_uniform_buf,
+            &dummy_converted_view,
+            &dummy_converted_view,
+            &linear_sampler,
+        );
+
         Self {
             yuv8_layout,
             yuv10_layout,
@@ -277,6 +476,10 @@ impl RendererResources {
             compose_pipeline_layout,
             compose_pipelines: HashMap::new(),
             linear_sampler,
+            _dummy_converted_tex: dummy_converted_tex,
+            dummy_converted_view,
+            compose_uniform_buf,
+            compose_bind_group,
             streams: [None, None],
             last_errors: [None, None],
             pass1_runs: [0, 0],
@@ -324,6 +527,34 @@ impl RendererResources {
             });
     }
 
+    fn rebuild_compose_bind_group(&mut self, device: &wgpu::Device) {
+        let view_a = self.streams[0]
+            .as_ref()
+            .map(|s| &s.converted_view)
+            .unwrap_or(&self.dummy_converted_view);
+        let view_b = self.streams[1]
+            .as_ref()
+            .map(|s| &s.converted_view)
+            .unwrap_or(&self.dummy_converted_view);
+        self.compose_bind_group = create_compose_bind_group(
+            device,
+            &self.compose_bgl,
+            &self.compose_uniform_buf,
+            view_a,
+            view_b,
+            &self.linear_sampler,
+        );
+    }
+
+    /// Clears GPU resources for `stream_id` and rebinds Pass 2 safely to the dummy view.
+    pub fn clear_stream(&mut self, device: &wgpu::Device, stream_id: StreamId) {
+        let idx = stream_id.index();
+        self.last_errors[idx] = None;
+        if self.streams[idx].take().is_some() {
+            self.rebuild_compose_bind_group(device);
+        }
+    }
+
     /// Number of Pass 1 render passes executed for `stream_id`.
     pub fn pass1_runs(&self, stream_id: StreamId) -> u64 {
         self.pass1_runs[stream_id.index()]
@@ -354,8 +585,8 @@ impl RendererResources {
     }
 
     /// Validates dimensions, uploads source planes when `frame.generation_id` changes,
-    /// and executes Pass 1 into `Rgba16Float` ONLY when `(frame.generation_id, color_config.version)`
-    /// changes.
+    /// and executes Pass 1 into `Rgba16Float` ONLY when
+    /// `(frame.generation_id, color_config.version, color_override)` changes.
     pub fn prepare_stream(
         &mut self,
         device: &wgpu::Device,
@@ -387,12 +618,11 @@ impl RendererResources {
             return Err(msg);
         }
 
-        // Disable manual color override on swscale RGBA8 fallback frames (already converted on CPU).
         let effective_override = match &frame.planes {
             FramePlanes::Rgba8Fallback { .. } => ColorOverride::default(),
             FramePlanes::PlanarYuv { .. } => color_override,
         };
-        let resolved = resolve_color_params(&frame.color_info, effective_override);
+        let resolved = resolve_color_params_for_frame(frame, effective_override);
 
         let desired_kind = match &frame.planes {
             FramePlanes::PlanarYuv { format, .. } => {
@@ -426,11 +656,14 @@ impl RendererResources {
         if needs_alloc {
             let state = self.allocate_stream_state(device, desired_kind);
             self.streams[idx] = Some(state);
+            self.rebuild_compose_bind_group(device);
         }
 
         let st = self.streams[idx].as_mut().expect("stream state allocated");
         let needs_upload = st.last_generation_id != frame.generation_id;
-        let needs_pass1 = needs_upload || st.last_color_params_version != color_params_version;
+        let needs_pass1 = needs_upload
+            || st.last_color_params_version != color_params_version
+            || st.last_color_override != effective_override;
 
         if needs_upload {
             upload_frame_planes(queue, &st.source_textures, frame)?;
@@ -471,6 +704,7 @@ impl RendererResources {
             }
 
             st.last_color_params_version = color_params_version;
+            st.last_color_override = effective_override;
             self.pass1_runs[idx] += 1;
         }
 
@@ -478,7 +712,7 @@ impl RendererResources {
         Ok(resolved)
     }
 
-    /// Updates Pass 2 uniforms for `stream_id` from the shared [`ViewportTransform`].
+    /// Backwards-compatible single-stream Pass 2 uniform update (preserves Milestone 2 tests).
     pub fn update_compose_uniforms(
         &self,
         queue: &wgpu::Queue,
@@ -491,22 +725,142 @@ impl RendererResources {
         let Some(st) = &self.streams[stream_id.index()] else {
             return;
         };
+        let geom = FrameGeometry {
+            coded_width: transform.coded_width,
+            coded_height: transform.coded_height,
+            sample_aspect_ratio: (1, 1),
+            display_matrix: None,
+        };
+        let _ = geom; // Preserve exact ViewportTransform affine directly:
         let affine = transform.to_gpu_affine();
+        let tex_size = [st.coded_width as f32, st.coded_height as f32];
+        let zero_uv = [-1.0_f32, -1.0_f32];
+        let zero_row = [0.0_f32, 0.0_f32];
+
+        let (mode, ua, r0a, r1a, tsa, ub, r0b, r1b, tsb, has_a, has_b) = match stream_id {
+            StreamId::A => (
+                ComposeShaderMode::SingleA as u32,
+                affine.uv_origin,
+                affine.uv_row0,
+                affine.uv_row1,
+                tex_size,
+                zero_uv,
+                zero_row,
+                zero_row,
+                [1.0, 1.0],
+                1u32,
+                0u32,
+            ),
+            StreamId::B => (
+                ComposeShaderMode::SingleB as u32,
+                zero_uv,
+                zero_row,
+                zero_row,
+                [1.0, 1.0],
+                affine.uv_origin,
+                affine.uv_row0,
+                affine.uv_row1,
+                tex_size,
+                0u32,
+                1u32,
+            ),
+        };
+
         let uniforms = ComposeUniforms {
             viewport_origin_px: affine.viewport_origin_px,
-            uv_origin: affine.uv_origin,
-            uv_row0: affine.uv_row0,
-            uv_row1: affine.uv_row1,
-            tex_size: [st.coded_width as f32, st.coded_height as f32],
+            viewport_size_px: [
+                transform.viewport.width_px as f32,
+                transform.viewport.height_px as f32,
+            ],
+            uv_origin_a: ua,
+            uv_row0_a: r0a,
+            uv_row1_a: r1a,
+            tex_size_a: tsa,
+            uv_origin_b: ub,
+            uv_row0_b: r0b,
+            uv_row1_b: r1b,
+            tex_size_b: tsb,
+            mode,
+            diff_vis_mode: DiffVisualMode::Standard as u32,
             target_is_srgb: u32::from(target_format.is_srgb()),
             use_nearest: u32::from(sampling.use_nearest(transform.zoom)),
+            split_pos_px: 0.5 * (transform.viewport.width_px as f32),
+            diff_boost: 1.0,
+            diff_threshold: 0.0,
+            onion_opacity: 0.5,
+            oob_mask: 0,
+            has_a,
+            has_b,
+            _pad: 0,
             bg_color,
         };
-        queue.write_buffer(&st.compose_uniform_buf, 0, bytemuck::bytes_of(&uniforms));
+        queue.write_buffer(&self.compose_uniform_buf, 0, bytemuck::bytes_of(&uniforms));
     }
 
-    /// Issues Pass 2 draw commands into an active `wgpu::RenderPass` strictly clamped to
-    /// `clamped_clip` (safe against `0x0` minimized windows and OOB/collapsed clip rects).
+    /// Updates Pass 2 dual-stream uniforms from the shared [`DualViewportTransform`] and [`ComposeParams`].
+    pub fn update_dual_compose_uniforms(
+        &self,
+        queue: &wgpu::Queue,
+        transform: &DualViewportTransform,
+        target_format: wgpu::TextureFormat,
+        params: &ComposeParams,
+    ) {
+        let (aff_a, aff_b) = transform.to_gpu_affines();
+        let has_a = u32::from(self.streams[0].is_some() && self.last_errors[0].is_none());
+        let has_b = u32::from(self.streams[1].is_some() && self.last_errors[1].is_none());
+        let tex_size_a = self.streams[0]
+            .as_ref()
+            .map(|s| [s.coded_width as f32, s.coded_height as f32])
+            .unwrap_or([1.0, 1.0]);
+        let tex_size_b = self.streams[1]
+            .as_ref()
+            .map(|s| [s.coded_width as f32, s.coded_height as f32])
+            .unwrap_or([1.0, 1.0]);
+
+        let split_pos_px = match params.mode {
+            ComposeShaderMode::SideBySide => transform.side_by_side_split_px() as f32,
+            _ => params.split_pos.clamp(0.0, 1.0) * (transform.viewport.width_px as f32),
+        };
+        let oob_mask = u32::from(params.a_out_of_bounds) | (u32::from(params.b_out_of_bounds) << 1);
+        let use_nearest = params
+            .sampling
+            .use_nearest_for_mode(transform.zoom, params.mode.is_diff_mode());
+
+        let uniforms = ComposeUniforms {
+            viewport_origin_px: [
+                transform.viewport.left_px as f32,
+                transform.viewport.top_px as f32,
+            ],
+            viewport_size_px: [
+                transform.viewport.width_px as f32,
+                transform.viewport.height_px as f32,
+            ],
+            uv_origin_a: aff_a.uv_origin,
+            uv_row0_a: aff_a.uv_row0,
+            uv_row1_a: aff_a.uv_row1,
+            tex_size_a,
+            uv_origin_b: aff_b.uv_origin,
+            uv_row0_b: aff_b.uv_row0,
+            uv_row1_b: aff_b.uv_row1,
+            tex_size_b,
+            mode: params.mode as u32,
+            diff_vis_mode: params.diff_vis_mode as u32,
+            target_is_srgb: u32::from(target_format.is_srgb()),
+            use_nearest: u32::from(use_nearest),
+            split_pos_px,
+            diff_boost: params.diff_boost.max(0.0),
+            diff_threshold: params.diff_threshold.clamp(0.0, 1.0),
+            onion_opacity: params.onion_opacity.clamp(0.0, 1.0),
+            oob_mask,
+            has_a,
+            has_b,
+            _pad: 0,
+            bg_color: params.bg_color,
+        };
+        queue.write_buffer(&self.compose_uniform_buf, 0, bytemuck::bytes_of(&uniforms));
+    }
+
+    /// Backwards-compatible single-stream Pass 2 draw helper (preserves Milestone 2 tests).
     pub fn paint_stream(
         &self,
         render_pass: &mut wgpu::RenderPass<'_>,
@@ -514,12 +868,21 @@ impl RendererResources {
         target_format: wgpu::TextureFormat,
         clamped_clip: ClampedRect,
     ) {
-        if self.last_errors[stream_id.index()].is_some() {
+        if self.last_errors[stream_id.index()].is_some() || self.streams[stream_id.index()].is_none()
+        {
             return;
         }
-        let Some(st) = &self.streams[stream_id.index()] else {
-            return;
-        };
+        self.paint_compose(render_pass, target_format, clamped_clip);
+    }
+
+    /// Issues Pass 2 draw commands into an active `wgpu::RenderPass` strictly clamped to
+    /// `clamped_clip` (safe against `0x0` minimized windows and OOB/collapsed clip rects).
+    pub fn paint_compose(
+        &self,
+        render_pass: &mut wgpu::RenderPass<'_>,
+        target_format: wgpu::TextureFormat,
+        clamped_clip: ClampedRect,
+    ) {
         let Some(pipeline) = self.compose_pipelines.get(&target_format) else {
             return;
         };
@@ -539,7 +902,7 @@ impl RendererResources {
             clamped_clip.height,
         );
         render_pass.set_pipeline(pipeline);
-        render_pass.set_bind_group(0, &st.compose_bind_group, &[]);
+        render_pass.set_bind_group(0, &self.compose_bind_group, &[]);
         render_pass.draw(0..3, 0..1);
     }
 
@@ -577,32 +940,6 @@ impl RendererResources {
             size: std::mem::size_of::<ConvertUniforms>() as u64,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
-        });
-
-        let compose_uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("mediadiff_compose_uniforms"),
-            size: std::mem::size_of::<ComposeUniforms>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-
-        let compose_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("mediadiff_compose_bg"),
-            layout: &self.compose_bgl,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: compose_uniform_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&converted_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::Sampler(&self.linear_sampler),
-                },
-            ],
         });
 
         let (source_textures, convert_bind_group) = match kind {
@@ -712,27 +1049,30 @@ impl RendererResources {
             converted_view,
             convert_uniform_buf,
             convert_bind_group,
-            compose_uniform_buf,
-            compose_bind_group,
             last_generation_id: 0,
             last_color_params_version: 0,
+            last_color_override: ColorOverride::default(),
             coded_width,
             coded_height,
         }
     }
 }
 
-/// `egui_wgpu::CallbackTrait` implementation connecting `eframe` UI frames to Pass 1 (`prepare`)
-/// and Pass 2 (`paint`).
-pub struct VideoPaintCallback {
-    pub stream_id: StreamId,
+/// Per-stream input passed into [`VideoPaintCallback`].
+pub struct StreamPaintInput {
     pub frame: Arc<DecodedFrame>,
     pub color_config: StreamColorConfig,
-    pub transform: ViewportTransform,
+}
+
+/// `egui_wgpu::CallbackTrait` implementation connecting `eframe` UI frames to Pass 1 (`prepare`)
+/// for Stream A & Stream B and Pass 2 (`paint`) dual-stream composition.
+pub struct VideoPaintCallback {
+    pub stream_a: Option<StreamPaintInput>,
+    pub stream_b: Option<StreamPaintInput>,
+    pub transform: DualViewportTransform,
+    pub compose: ComposeParams,
     pub target_format: wgpu::TextureFormat,
-    pub sampling: SamplingMode,
-    pub bg_color: [f32; 4],
-    pub gpu_error_slot: Arc<Mutex<Option<String>>>,
+    pub gpu_error_slots: [Arc<Mutex<Option<String>>>; 2],
 }
 
 impl egui_wgpu::CallbackTrait for VideoPaintCallback {
@@ -752,33 +1092,48 @@ impl egui_wgpu::CallbackTrait for VideoPaintCallback {
             .expect("RendererResources inserted");
         resources.ensure_compose_pipeline(device, self.target_format);
 
-        match resources.prepare_stream(
-            device,
-            queue,
-            egui_encoder,
-            self.stream_id,
-            &self.frame,
-            self.color_config,
-        ) {
-            Ok(_) => {
-                if let Ok(mut slot) = self.gpu_error_slot.lock() {
-                    *slot = None;
+        for (stream_id, input_opt) in [
+            (StreamId::A, self.stream_a.as_ref()),
+            (StreamId::B, self.stream_b.as_ref()),
+        ] {
+            let slot = &self.gpu_error_slots[stream_id.index()];
+            match input_opt {
+                Some(input) => {
+                    match resources.prepare_stream(
+                        device,
+                        queue,
+                        egui_encoder,
+                        stream_id,
+                        &input.frame,
+                        input.color_config,
+                    ) {
+                        Ok(_) => {
+                            if let Ok(mut err) = slot.lock() {
+                                *err = None;
+                            }
+                        }
+                        Err(msg) => {
+                            if let Ok(mut err) = slot.lock() {
+                                *err = Some(msg);
+                            }
+                        }
+                    }
                 }
-                resources.update_compose_uniforms(
-                    queue,
-                    self.stream_id,
-                    &self.transform,
-                    self.target_format,
-                    self.sampling,
-                    self.bg_color,
-                );
-            }
-            Err(err) => {
-                if let Ok(mut slot) = self.gpu_error_slot.lock() {
-                    *slot = Some(err);
+                None => {
+                    resources.clear_stream(device, stream_id);
+                    if let Ok(mut err) = slot.lock() {
+                        *err = None;
+                    }
                 }
             }
         }
+
+        resources.update_dual_compose_uniforms(
+            queue,
+            &self.transform,
+            self.target_format,
+            &self.compose,
+        );
         Vec::new()
     }
 
@@ -809,8 +1164,40 @@ impl egui_wgpu::CallbackTrait for VideoPaintCallback {
         let Some(resources) = callback_resources.get::<RendererResources>() else {
             return;
         };
-        resources.paint_stream(render_pass, self.stream_id, self.target_format, clamped_clip);
+        resources.paint_compose(render_pass, self.target_format, clamped_clip);
     }
+}
+
+fn create_compose_bind_group(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    uniform_buf: &wgpu::Buffer,
+    view_a: &wgpu::TextureView,
+    view_b: &wgpu::TextureView,
+    sampler: &wgpu::Sampler,
+) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("mediadiff_compose_bg"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: uniform_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::TextureView(view_a),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: wgpu::BindingResource::TextureView(view_b),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: wgpu::BindingResource::Sampler(sampler),
+            },
+        ],
+    })
 }
 
 fn texture_entry(binding: u32, sample_type: wgpu::TextureSampleType) -> wgpu::BindGroupLayoutEntry {

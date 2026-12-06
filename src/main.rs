@@ -45,31 +45,14 @@ fn main() -> ExitCode {
         return run_info_cli(&cli);
     }
 
-    if let Some(ref file_a) = cli.file_a {
-        if cli.file_b.is_some() {
-            eprintln!(
-                "note: dual-video comparison arrives in Milestone 3; opening {} in single-video viewer",
-                file_a.display()
-            );
+    // Launch GPU viewer with 0 (empty drop zone), 1 (single-video), or 2 (dual-video) files.
+    match mediadiff::app::run_viewer(cli.file_a, cli.file_b) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("error: viewer failed: {e}");
+            ExitCode::from(2)
         }
-        return match mediadiff::app::run_single_video_viewer(file_a) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(e) => {
-                eprintln!("error: viewer failed: {e}");
-                ExitCode::from(2)
-            }
-        };
     }
-
-    // Bare `mediadiff` with no arguments: print CLI usage without starting a GUI window.
-    let version = rsmpeg::avutil::version_info()
-        .to_string_lossy()
-        .into_owned();
-    println!("mediadiff linked against FFmpeg {version}");
-    println!("Usage:");
-    println!("  mediadiff <file>                        Open single-video GPU viewer");
-    println!("  mediadiff --info <file_a> <file_b>      Headless side-by-side metadata diff");
-    ExitCode::SUCCESS
 }
 
 fn run_info_cli(cli: &Cli) -> ExitCode {

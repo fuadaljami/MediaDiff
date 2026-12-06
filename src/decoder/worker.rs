@@ -38,8 +38,12 @@ pub enum SeekTarget {
     /// Display-order frame index (signed so callers can pass `master_idx + frame_offset`
     /// directly and receive `EpochResult::OutOfBounds` cleanly when negative or past EOF).
     FrameIndex(i64),
-    /// Normalized nanoseconds relative to stream frame 0, plus optional `±N` frame offset.
+    /// Normalized nanoseconds relative to stream frame 0 (floor match `pts_ns <= target`),
+    /// plus optional `±N` frame offset.
     PtsNs { pts_ns: i64, frame_offset: i64 },
+    /// Normalized nanoseconds relative to stream frame 0 (nearest match with deterministic
+    /// earlier-frame tie-break), plus optional `±N` frame offset.
+    NearestPtsNs { pts_ns: i64, frame_offset: i64 },
 }
 
 /// Reply payload for a single `sync_epoch`.
@@ -132,6 +136,15 @@ impl DecoderWorker {
         on_event: Option<Arc<dyn Fn() + Send + Sync>>,
     ) -> Result<Self> {
         Self::spawn_with_full_options(path, DEFAULT_CACHE_MAX_BYTES, false, on_event)
+    }
+
+    /// Opens `path` with an explicit byte budget for `FrameCache` and optional UI wakeup callback.
+    pub fn spawn_with_cache_budget_and_wakeup(
+        path: impl AsRef<Path>,
+        cache_max_bytes: usize,
+        on_event: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> Result<Self> {
+        Self::spawn_with_full_options(path, cache_max_bytes, false, on_event)
     }
 
     /// Opens `path` with an explicit byte budget for `FrameCache` (useful in tests).
@@ -633,7 +646,11 @@ impl DecoderEngine {
             SeekTarget::PtsNs {
                 pts_ns,
                 frame_offset,
-            } => self.seek_pts_ns(pts_ns, frame_offset, active_epoch),
+            } => self.seek_pts_ns(pts_ns, frame_offset, false, active_epoch),
+            SeekTarget::NearestPtsNs {
+                pts_ns,
+                frame_offset,
+            } => self.seek_pts_ns(pts_ns, frame_offset, true, active_epoch),
         }
     }
 
@@ -693,12 +710,16 @@ impl DecoderEngine {
         &mut self,
         pts_ns: i64,
         frame_offset: i64,
+        nearest: bool,
         active_epoch: Option<u64>,
     ) -> EpochResult {
-        let outcome = match self
-            .indexer
-            .wait_for_pts_ns_interruptible(pts_ns, || self.is_seek_interrupted(active_epoch))
-        {
+        let outcome = match if nearest {
+            self.indexer
+                .wait_for_nearest_pts_ns_interruptible(pts_ns, || self.is_seek_interrupted(active_epoch))
+        } else {
+            self.indexer
+                .wait_for_pts_ns_interruptible(pts_ns, || self.is_seek_interrupted(active_epoch))
+        } {
             Ok(v) => v,
             Err(e) => return EpochResult::Error(format!("{e:#}")),
         };

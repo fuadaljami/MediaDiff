@@ -96,6 +96,40 @@ impl IndexState {
         Some(pos.saturating_sub(1).min(len - 1))
     }
 
+    /// Looks up the display frame whose `pts_ns` is nearest to `target_pts_ns`, using a
+    /// deterministic tie-break (earlier frame index wins exact midpoint ties).
+    ///
+    /// Returns `None` if no finalized display frames exist.
+    pub fn nearest_frame_at_pts_ns(&self, target_pts_ns: i64) -> Option<usize> {
+        let len = if self.is_complete {
+            self.entries.len()
+        } else {
+            self.safe_prefix_len
+        };
+        if len == 0 {
+            return None;
+        }
+        let slice = &self.entries[..len];
+        if target_pts_ns <= slice[0].pts_ns {
+            return Some(0);
+        }
+        let pos = slice.partition_point(|e| e.pts_ns <= target_pts_ns);
+        let lo = pos.saturating_sub(1).min(len - 1);
+        if pos < len {
+            let hi = pos;
+            let dist_lo = target_pts_ns.abs_diff(slice[lo].pts_ns);
+            let dist_hi = slice[hi].pts_ns.abs_diff(target_pts_ns);
+            // Deterministic tie-break: earlier frame (`lo`) wins when distances are equal.
+            if dist_lo <= dist_hi {
+                Some(lo)
+            } else {
+                Some(hi)
+            }
+        } else {
+            Some(lo)
+        }
+    }
+
     /// Estimated end timestamp (exclusive) in normalized nanoseconds.
     pub fn end_pts_ns(&self) -> Option<i64> {
         let last = self.entries.last()?;
@@ -324,6 +358,38 @@ impl BackgroundIndexer {
             st = cv.wait(st).unwrap();
         }
         let idx = st.frame_at_pts_ns(target_pts_ns);
+        let entry = idx.and_then(|i| st.entries.get(i).copied());
+        Ok(WaitFrameOutcome::Ready {
+            entry,
+            total_known: st.entries.len(),
+            is_complete: st.is_complete,
+        })
+    }
+
+    /// Waits until the indexer has indexed past `target_pts_ns`, finished, or `is_interrupted()`
+    /// becomes true, then returns the nearest frame by `pts_ns` (earlier frame wins exact ties).
+    pub fn wait_for_nearest_pts_ns_interruptible(
+        &self,
+        target_pts_ns: i64,
+        is_interrupted: impl Fn() -> bool,
+    ) -> Result<WaitFrameOutcome> {
+        let (lock, cv) = &*self.state;
+        let mut st = lock.lock().unwrap();
+        loop {
+            if is_interrupted() || self.cancel.load(Ordering::Acquire) {
+                return Ok(WaitFrameOutcome::Interrupted);
+            }
+            if let Some(ref err) = st.error {
+                anyhow::bail!("background indexer failed: {err}");
+            }
+            let have_past_target = st.safe_prefix_len > 0
+                && st.entries[st.safe_prefix_len - 1].pts_ns >= target_pts_ns;
+            if st.is_complete || have_past_target {
+                break;
+            }
+            st = cv.wait(st).unwrap();
+        }
+        let idx = st.nearest_frame_at_pts_ns(target_pts_ns);
         let entry = idx.and_then(|i| st.entries.get(i).copied());
         Ok(WaitFrameOutcome::Ready {
             entry,

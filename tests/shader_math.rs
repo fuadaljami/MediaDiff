@@ -13,10 +13,20 @@ use mediadiff::decoder::types::{
     next_frame_generation_id,
 };
 use mediadiff::decoder::worker::{DecoderWorker, EpochResult, SeekTarget};
-use mediadiff::renderer::color::{ColorMatrix, ColorOverride, ColorRange, resolve_color_params};
-use mediadiff::renderer::pipeline::{RendererResources, SamplingMode, StreamColorConfig, StreamId};
-use mediadiff::renderer::probe::{probe_coded_pixel, probe_pixel_at_screen_pt};
-use mediadiff::renderer::transform::{ClampedRect, ViewportPixels, ViewportTransform};
+use mediadiff::renderer::color::{
+    ColorMatrix, ColorOverride, ColorRange, resolve_color_params, resolve_color_params_for_frame,
+};
+use mediadiff::renderer::pipeline::{
+    ComposeParams, ComposeShaderMode, DiffVisualMode, RendererResources, SamplingMode,
+    StreamColorConfig, StreamId,
+};
+use mediadiff::renderer::probe::{
+    probe_coded_pixel, probe_dual_at_screen_pt, probe_pixel_at_screen_pt,
+};
+use mediadiff::renderer::transform::{
+    ClampedRect, DualLayout, DualViewportTransform, FrameGeometry, ViewportPixels,
+    ViewportTransform,
+};
 use rsmpeg::ffi;
 
 struct HeadlessGpu {
@@ -1685,5 +1695,1151 @@ fn corpus_end_to_end_pass1_and_pass2_smoke_and_hdr_autorotate() {
         assert!((p1_luma - probe.luma_norm).abs() < 2e-3);
     }
 }
+
+// ---------------------------------------------------------------------------
+// Milestone 3 Stage 2: Dual-Stream Pass 2 Comparison Modes & Accuracy Tests
+// ---------------------------------------------------------------------------
+
+#[allow(clippy::too_many_arguments)]
+fn run_dual_pass1_and_pass2_bgra8(
+    gpu: &HeadlessGpu,
+    renderer: &mut RendererResources,
+    frame_a: Option<(&DecodedFrame, StreamColorConfig)>,
+    frame_b: Option<(&DecodedFrame, StreamColorConfig)>,
+    transform: &DualViewportTransform,
+    params: &ComposeParams,
+    target_format: wgpu::TextureFormat,
+    target_w: u32,
+    target_h: u32,
+    clip: ClampedRect,
+) -> Vec<[u8; 4]> {
+    let scope = gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
+    renderer.ensure_compose_pipeline(&gpu.device, target_format);
+
+    let target_tex = gpu.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("test_dual_pass2_target"),
+        size: wgpu::Extent3d {
+            width: target_w,
+            height: target_h,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: target_format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let target_view = target_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+    let mut encoder = gpu
+        .device
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("test_dual_pass1_pass2_encoder"),
+        });
+
+    match frame_a {
+        Some((fa, cfg_a)) => {
+            renderer
+                .prepare_stream(&gpu.device, &gpu.queue, &mut encoder, StreamId::A, fa, cfg_a)
+                .expect("prepare_stream A failed");
+        }
+        None => renderer.clear_stream(&gpu.device, StreamId::A),
+    }
+    match frame_b {
+        Some((fb, cfg_b)) => {
+            renderer
+                .prepare_stream(&gpu.device, &gpu.queue, &mut encoder, StreamId::B, fb, cfg_b)
+                .expect("prepare_stream B failed");
+        }
+        None => renderer.clear_stream(&gpu.device, StreamId::B),
+    }
+
+    renderer.update_dual_compose_uniforms(&gpu.queue, transform, target_format, params);
+
+    {
+        let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("test_dual_pass2_compose"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &target_view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        renderer.paint_compose(&mut rpass, target_format, clip);
+    }
+
+    let unpadded_bpr = target_w * 4;
+    let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+    let padded_bpr = unpadded_bpr.div_ceil(align) * align;
+    let staging = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("readback_dual_bgra8_staging"),
+        size: u64::from(padded_bpr) * u64::from(target_h),
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    encoder.copy_texture_to_buffer(
+        wgpu::TexelCopyTextureInfo {
+            texture: &target_tex,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        wgpu::TexelCopyBufferInfo {
+            buffer: &staging,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(padded_bpr),
+                rows_per_image: Some(target_h),
+            },
+        },
+        wgpu::Extent3d {
+            width: target_w,
+            height: target_h,
+            depth_or_array_layers: 1,
+        },
+    );
+    gpu.queue.submit([encoder.finish()]);
+
+    let slice = staging.slice(..);
+    let (tx, rx) = std::sync::mpsc::channel();
+    slice.map_async(wgpu::MapMode::Read, move |res| {
+        let _ = tx.send(res);
+    });
+    let _ = gpu.device.poll(wgpu::PollType::wait_indefinitely());
+    rx.recv().unwrap().expect("map_async failed");
+
+    let data = slice.get_mapped_range().expect("get_mapped_range failed");
+    let mut out = Vec::with_capacity((target_w * target_h) as usize);
+    for y in 0..target_h {
+        let row_start = (y * padded_bpr) as usize;
+        for x in 0..target_w {
+            let off = row_start + (x * 4) as usize;
+            out.push([data[off + 2], data[off + 1], data[off], data[off + 3]]);
+        }
+    }
+    drop(data);
+    staging.unmap();
+
+    let err = pollster::block_on(scope.pop());
+    assert!(
+        err.is_none(),
+        "wgpu validation error in Dual Pass 2 on {}: {err:?}",
+        gpu.adapter_label
+    );
+    out
+}
+
+fn make_solid_yuv444_8(w: u32, h: u32, y_v: u16, u_v: u16, v_v: u16) -> DecodedFrame {
+    let n = (w * h) as usize;
+    make_synthetic_frame(
+        w,
+        h,
+        &vec![y_v; n],
+        &vec![u_v; n],
+        &vec![v_v; n],
+        PlanarYuvFormat::Yuv444p8,
+        ffi::AVCOL_SPC_BT709,
+        ffi::AVCOL_RANGE_JPEG,
+        ffi::AVCHROMA_LOC_LEFT,
+    )
+}
+
+#[test]
+fn pass2_split_wipe_boundary_and_side_by_side() {
+    let Some(gpu) = acquire_gpu() else { return };
+    let _guard = gpu.lock.lock().unwrap();
+    let mut renderer = RendererResources::new(&gpu.device);
+
+    // Distinct solid frames: A = reddish (Y=80, U=90, V=220), B = cyanish (Y=180, U=210, V=40)
+    let (w, h) = (64_u32, 32_u32);
+    let fa = make_solid_yuv444_8(w, h, 80, 90, 220);
+    let fb = make_solid_yuv444_8(w, h, 180, 210, 40);
+    let ra = resolve_color_params_for_frame(&fa, ColorOverride::default());
+    let rb = resolve_color_params_for_frame(&fb, ColorOverride::default());
+    let exp_a = probe_coded_pixel(&fa, &ra, 0, 0).unwrap().rgb_u8;
+    let exp_b = probe_coded_pixel(&fb, &rb, 0, 0).unwrap().rgb_u8;
+    assert!((i32::from(exp_a[0]) - i32::from(exp_b[0])).abs() > 80);
+
+    let cfg = StreamColorConfig {
+        override_cfg: ColorOverride::default(),
+        version: 1,
+    };
+
+    // 1. Split Wipe across 0.25, 0.5, 0.75 on both Unorm and Srgb targets
+    let vp = ViewportPixels::from_physical(0, 0, w as i32, h as i32, 1.0);
+    let dual = DualViewportTransform::new(
+        Some(FrameGeometry::from_frame(&fa)),
+        Some(FrameGeometry::from_frame(&fb)),
+        vp,
+        DualLayout::Overlay,
+        1.0,
+        [0.0, 0.0],
+    );
+    let clip = ClampedRect {
+        x: 0,
+        y: 0,
+        width: w,
+        height: h,
+    };
+
+    for target_fmt in [
+        wgpu::TextureFormat::Bgra8Unorm,
+        wgpu::TextureFormat::Bgra8UnormSrgb,
+    ] {
+        for &split in &[0.25_f32, 0.5, 0.75] {
+            let params = ComposeParams {
+                mode: ComposeShaderMode::SplitWipe,
+                sampling: SamplingMode::Nearest,
+                split_pos: split,
+                ..Default::default()
+            };
+            let img = run_dual_pass1_and_pass2_bgra8(
+                gpu,
+                &mut renderer,
+                Some((&fa, cfg)),
+                Some((&fb, cfg)),
+                &dual,
+                &params,
+                target_fmt,
+                w,
+                h,
+                clip,
+            );
+            let split_x = (split * (w as f32)) as u32;
+            for x in 0..w {
+                let px = img[(16 * w + x) as usize];
+                assert_eq!(px[3], 255, "alpha must always be 255");
+                let expected = if x < split_x { exp_a } else { exp_b };
+                for c in 0..3 {
+                    assert!(
+                        (i32::from(px[c]) - i32::from(expected[c])).abs() <= 1,
+                        "SplitWipe {target_fmt:?} split={split} x={x} ch {c}: got={}, exp={}",
+                        px[c],
+                        expected[c]
+                    );
+                }
+            }
+        }
+    }
+
+    // 2. Side-by-Side (single quad) with synchronized non-zero pan & zoom
+    let (tw, th) = (128_u32, 48_u32);
+    let vp_sbs = ViewportPixels::from_physical(0, 0, tw as i32, th as i32, 1.0);
+    let dual_sbs = DualViewportTransform::new(
+        Some(FrameGeometry::from_frame(&fa)),
+        Some(FrameGeometry::from_frame(&fb)),
+        vp_sbs,
+        DualLayout::SideBySide,
+        1.0,
+        [4.0, -2.0],
+    );
+    let params_sbs = ComposeParams {
+        mode: ComposeShaderMode::SideBySide,
+        sampling: SamplingMode::Nearest,
+        bg_color: [0.05, 0.05, 0.05, 1.0],
+        ..Default::default()
+    };
+    let sbs_img = run_dual_pass1_and_pass2_bgra8(
+        gpu,
+        &mut renderer,
+        Some((&fa, cfg)),
+        Some((&fb, cfg)),
+        &dual_sbs,
+        &params_sbs,
+        wgpu::TextureFormat::Bgra8Unorm,
+        tw,
+        th,
+        ClampedRect {
+            x: 0,
+            y: 0,
+            width: tw,
+            height: th,
+        },
+    );
+
+    // Left half center (32 + 4 = 36, 24 - 2 = 22) shows A; right half center (96 + 4 = 100, 22) shows B
+    let left_px = sbs_img[(22 * tw + 36) as usize];
+    let right_px = sbs_img[(22 * tw + 100) as usize];
+    for c in 0..3 {
+        assert!((i32::from(left_px[c]) - i32::from(exp_a[c])).abs() <= 1);
+        assert!((i32::from(right_px[c]) - i32::from(exp_b[c])).abs() <= 1);
+    }
+
+    // Dual probe hovering left half reads BOTH A and B!
+    let probe = probe_dual_at_screen_pt(
+        Some((&fa, &ra)),
+        Some((&fb, &rb)),
+        &dual_sbs,
+        36.2,
+        22.2,
+    );
+    assert!(probe.a.is_some() && probe.b.is_some() && probe.delta.is_some());
+    assert_eq!(probe.a.unwrap().rgb_u8, exp_a);
+    assert_eq!(probe.b.unwrap().rgb_u8, exp_b);
+}
+
+#[test]
+fn pass2_diff_boost_threshold_binary_heatmap_and_plane_true_luma_diff() {
+    let Some(gpu) = acquire_gpu() else { return };
+    let _guard = gpu.lock.lock().unwrap();
+    let mut renderer = RendererResources::new(&gpu.device);
+
+    // 4x1 full-range 4:4:4 frames testing:
+    //   px 0: identical (Y=100, U=128, V=128)
+    //   px 1: small delta (+4 Y -> 4/255 = 0.01569)
+    //   px 2: medium delta (+20 Y -> 20/255 = 0.07843)
+    //   px 3: CHROMA-ONLY change (same Y=128, U=128->40, V=128->220)
+    let fa = make_synthetic_frame(
+        4,
+        1,
+        &[100, 100, 100, 128],
+        &[128, 128, 128, 128],
+        &[128, 128, 128, 128],
+        PlanarYuvFormat::Yuv444p8,
+        ffi::AVCOL_SPC_BT709,
+        ffi::AVCOL_RANGE_JPEG,
+        ffi::AVCHROMA_LOC_LEFT,
+    );
+    let fb = make_synthetic_frame(
+        4,
+        1,
+        &[100, 104, 120, 128],
+        &[128, 128, 128, 40],
+        &[128, 128, 128, 220],
+        PlanarYuvFormat::Yuv444p8,
+        ffi::AVCOL_SPC_BT709,
+        ffi::AVCOL_RANGE_JPEG,
+        ffi::AVCHROMA_LOC_LEFT,
+    );
+    let cfg = StreamColorConfig {
+        override_cfg: ColorOverride::default(),
+        version: 1,
+    };
+    let vp = ViewportPixels::from_physical(0, 0, 4, 1, 1.0);
+    let dual = DualViewportTransform::new(
+        Some(FrameGeometry::from_frame(&fa)),
+        Some(FrameGeometry::from_frame(&fb)),
+        vp,
+        DualLayout::Overlay,
+        1.0,
+        [0.0, 0.0],
+    );
+    let clip = ClampedRect {
+        x: 0,
+        y: 0,
+        width: 4,
+        height: 1,
+    };
+
+    // 1. RGB Diff at 8x boost, threshold = 0
+    let rgb_diff_8x = run_dual_pass1_and_pass2_bgra8(
+        gpu,
+        &mut renderer,
+        Some((&fa, cfg)),
+        Some((&fb, cfg)),
+        &dual,
+        &ComposeParams {
+            mode: ComposeShaderMode::Diff,
+            diff_boost: 8.0,
+            diff_threshold: 0.0,
+            ..Default::default()
+        },
+        wgpu::TextureFormat::Bgra8Unorm,
+        4,
+        1,
+        clip,
+    );
+    // px 0: identical -> (0, 0, 0)
+    assert_eq!([rgb_diff_8x[0][0], rgb_diff_8x[0][1], rgb_diff_8x[0][2]], [0, 0, 0]);
+    // px 1: delta 4/255 * 8 = 32/255
+    for c in 0..3 {
+        assert!((i32::from(rgb_diff_8x[1][c]) - 32).abs() <= 1, "px1 ch {c}: {:?}", rgb_diff_8x[1]);
+    }
+    // px 2: delta 20/255 * 8 = 160/255
+    for c in 0..3 {
+        assert!((i32::from(rgb_diff_8x[2][c]) - 160).abs() <= 1, "px2 ch {c}: {:?}", rgb_diff_8x[2]);
+    }
+    // px 3: chroma-only change MUST show strong RGB Diff!
+    assert!(
+        rgb_diff_8x[3][0] > 200 && rgb_diff_8x[3][2] > 200,
+        "chroma-only change must appear in RGB Diff: {:?}",
+        rgb_diff_8x[3]
+    );
+
+    // 2. RGB Diff with threshold = 10/255 (clamps px 1 delta=4 to 0, keeps px 2 delta=20*8=160)
+    let rgb_diff_thresh = run_dual_pass1_and_pass2_bgra8(
+        gpu,
+        &mut renderer,
+        Some((&fa, cfg)),
+        Some((&fb, cfg)),
+        &dual,
+        &ComposeParams {
+            mode: ComposeShaderMode::Diff,
+            diff_boost: 8.0,
+            diff_threshold: 10.0 / 255.0,
+            ..Default::default()
+        },
+        wgpu::TextureFormat::Bgra8Unorm,
+        4,
+        1,
+        clip,
+    );
+    assert_eq!([rgb_diff_thresh[1][0], rgb_diff_thresh[1][1], rgb_diff_thresh[1][2]], [0, 0, 0]);
+    for &ch in rgb_diff_thresh[2].iter().take(3) {
+        assert!((i32::from(ch) - 160).abs() <= 1);
+    }
+
+    // 3. Binary & Heatmap visualization modes
+    let rgb_bin = run_dual_pass1_and_pass2_bgra8(
+        gpu,
+        &mut renderer,
+        Some((&fa, cfg)),
+        Some((&fb, cfg)),
+        &dual,
+        &ComposeParams {
+            mode: ComposeShaderMode::Diff,
+            diff_vis_mode: DiffVisualMode::Binary,
+            diff_threshold: 10.0 / 255.0,
+            ..Default::default()
+        },
+        wgpu::TextureFormat::Bgra8Unorm,
+        4,
+        1,
+        clip,
+    );
+    assert_eq!(rgb_bin[0][0], 0);
+    assert_eq!(rgb_bin[1][0], 0);
+    assert_eq!(rgb_bin[2], [255, 255, 255, 255]);
+    assert_eq!(rgb_bin[3], [255, 255, 255, 255]);
+
+    let rgb_heat = run_dual_pass1_and_pass2_bgra8(
+        gpu,
+        &mut renderer,
+        Some((&fa, cfg)),
+        Some((&fb, cfg)),
+        &dual,
+        &ComposeParams {
+            mode: ComposeShaderMode::Diff,
+            diff_vis_mode: DiffVisualMode::Heatmap,
+            diff_boost: 8.0,
+            diff_threshold: 10.0 / 255.0,
+            ..Default::default()
+        },
+        wgpu::TextureFormat::Bgra8Unorm,
+        4,
+        1,
+        clip,
+    );
+    assert_eq!([rgb_heat[0][0], rgb_heat[0][1], rgb_heat[0][2]], [0, 0, 0]);
+    assert_eq!([rgb_heat[1][0], rgb_heat[1][1], rgb_heat[1][2]], [0, 0, 0]);
+    assert!(rgb_heat[2][0] > 0 || rgb_heat[2][1] > 0 || rgb_heat[2][2] > 0);
+
+    // 4. Plane-True Luma Diff at 16x boost:
+    //    px 3 (chroma-only change!) MUST be strictly (0, 0, 0) even at 16x boost!
+    let luma_diff = run_dual_pass1_and_pass2_bgra8(
+        gpu,
+        &mut renderer,
+        Some((&fa, cfg)),
+        Some((&fb, cfg)),
+        &dual,
+        &ComposeParams {
+            mode: ComposeShaderMode::LumaDiff,
+            diff_boost: 16.0,
+            diff_threshold: 0.0,
+            ..Default::default()
+        },
+        wgpu::TextureFormat::Bgra8Unorm,
+        4,
+        1,
+        clip,
+    );
+    assert_eq!([luma_diff[0][0], luma_diff[0][1], luma_diff[0][2]], [0, 0, 0]);
+    // px 1: 4/255 * 16 = 64/255
+    for c in 0..3 {
+        assert!((i32::from(luma_diff[1][c]) - 64).abs() <= 1, "luma px1: {:?}", luma_diff[1]);
+    }
+    // px 2: 20/255 * 16 = 320/255 -> clamped to 255
+    assert_eq!(luma_diff[2], [255, 255, 255, 255]);
+    // px 3: chroma-only change -> STRICTLY ZERO luma diff!
+    assert_eq!(
+        [luma_diff[3][0], luma_diff[3][1], luma_diff[3][2]],
+        [0, 0, 0],
+        "Plane-true Luma Diff MUST ignore chroma-only changes even at 16x boost: {:?}",
+        luma_diff[3]
+    );
+}
+
+#[test]
+fn pass2_onion_skin_flicker_and_oob_hatch_pattern() {
+    let Some(gpu) = acquire_gpu() else { return };
+    let _guard = gpu.lock.lock().unwrap();
+    let mut renderer = RendererResources::new(&gpu.device);
+
+    // Solid grey A (Y=60 -> 60/255) and solid grey B (Y=200 -> 200/255)
+    let (w, h) = (32_u32, 32_u32);
+    let fa = make_solid_yuv444_8(w, h, 60, 128, 128);
+    let fb = make_solid_yuv444_8(w, h, 200, 128, 128);
+    let cfg = StreamColorConfig {
+        override_cfg: ColorOverride::default(),
+        version: 1,
+    };
+    let vp = ViewportPixels::from_physical(0, 0, w as i32, h as i32, 1.0);
+    let dual = DualViewportTransform::new(
+        Some(FrameGeometry::from_frame(&fa)),
+        Some(FrameGeometry::from_frame(&fb)),
+        vp,
+        DualLayout::Overlay,
+        1.0,
+        [0.0, 0.0],
+    );
+    let clip = ClampedRect {
+        x: 0,
+        y: 0,
+        width: w,
+        height: h,
+    };
+
+    // 1. Onion Skin: 0.0 -> 60, 0.5 -> 130, 1.0 -> 200 (tested on both Unorm and Srgb)
+    for target_fmt in [
+        wgpu::TextureFormat::Bgra8Unorm,
+        wgpu::TextureFormat::Bgra8UnormSrgb,
+    ] {
+        for &(opacity, expected) in &[(0.0_f32, 60_i32), (0.5, 130), (1.0, 200)] {
+            let img = run_dual_pass1_and_pass2_bgra8(
+                gpu,
+                &mut renderer,
+                Some((&fa, cfg)),
+                Some((&fb, cfg)),
+                &dual,
+                &ComposeParams {
+                    mode: ComposeShaderMode::OnionSkin,
+                    onion_opacity: opacity,
+                    ..Default::default()
+                },
+                target_fmt,
+                w,
+                h,
+                clip,
+            );
+            let px = img[(16 * w + 16) as usize];
+            assert_eq!(px[3], 255);
+            for &ch in px.iter().take(3) {
+                assert!(
+                    (i32::from(ch) - expected).abs() <= 1,
+                    "OnionSkin {target_fmt:?} opacity={opacity}: got={ch}, exp={expected}",
+                );
+            }
+        }
+    }
+
+    // 2. Flicker (SingleA vs SingleB) must trigger ZERO extra Pass 1 runs or uploads
+    let p1_a_before = renderer.pass1_runs(StreamId::A);
+    let p1_b_before = renderer.pass1_runs(StreamId::B);
+    let flick_a = run_dual_pass1_and_pass2_bgra8(
+        gpu,
+        &mut renderer,
+        Some((&fa, cfg)),
+        Some((&fb, cfg)),
+        &dual,
+        &ComposeParams {
+            mode: ComposeShaderMode::SingleA,
+            ..Default::default()
+        },
+        wgpu::TextureFormat::Bgra8Unorm,
+        w,
+        h,
+        clip,
+    );
+    let flick_b = run_dual_pass1_and_pass2_bgra8(
+        gpu,
+        &mut renderer,
+        Some((&fa, cfg)),
+        Some((&fb, cfg)),
+        &dual,
+        &ComposeParams {
+            mode: ComposeShaderMode::SingleB,
+            ..Default::default()
+        },
+        wgpu::TextureFormat::Bgra8Unorm,
+        w,
+        h,
+        clip,
+    );
+    assert_eq!(renderer.pass1_runs(StreamId::A), p1_a_before);
+    assert_eq!(renderer.pass1_runs(StreamId::B), p1_b_before);
+    assert!((i32::from(flick_a[0][0]) - 60).abs() <= 1);
+    assert!((i32::from(flick_b[0][0]) - 200).abs() <= 1);
+
+    // 3. OutOfBounds hatch pattern in Diff / LumaDiff / OnionSkin, while SplitWipe keeps held frame
+    for mode in [
+        ComposeShaderMode::Diff,
+        ComposeShaderMode::LumaDiff,
+        ComposeShaderMode::OnionSkin,
+    ] {
+        let img = run_dual_pass1_and_pass2_bgra8(
+            gpu,
+            &mut renderer,
+            Some((&fa, cfg)),
+            Some((&fb, cfg)),
+            &dual,
+            &ComposeParams {
+                mode,
+                b_out_of_bounds: true,
+                ..Default::default()
+            },
+            wgpu::TextureFormat::Bgra8Unorm,
+            w,
+            h,
+            clip,
+        );
+        // Hatch alternates two distinct stripe colors across horizontal pixels
+        let mut distinct = std::collections::BTreeSet::new();
+        for x in 0..16 {
+            distinct.insert(img[x as usize]);
+        }
+        assert_eq!(
+            distinct.len(),
+            2,
+            "OOB hatch in {mode:?} must render two alternating stripe colors, got {distinct:?}"
+        );
+    }
+
+    // SplitWipe with b_out_of_bounds=true MUST still render held clamped frame B on right half
+    let split_oob = run_dual_pass1_and_pass2_bgra8(
+        gpu,
+        &mut renderer,
+        Some((&fa, cfg)),
+        Some((&fb, cfg)),
+        &dual,
+        &ComposeParams {
+            mode: ComposeShaderMode::SplitWipe,
+            split_pos: 0.5,
+            b_out_of_bounds: true,
+            ..Default::default()
+        },
+        wgpu::TextureFormat::Bgra8Unorm,
+        w,
+        h,
+        clip,
+    );
+    assert!((i32::from(split_oob[8][0]) - 60).abs() <= 1);
+    assert!((i32::from(split_oob[24][0]) - 200).abs() <= 1);
+}
+
+#[test]
+fn pass2_mismatched_resolution_alignment_uv_bounds_and_dual_probe() {
+    let Some(gpu) = acquire_gpu() else { return };
+    let _guard = gpu.lock.lock().unwrap();
+    let mut renderer = RendererResources::new(&gpu.device);
+    let cfg = StreamColorConfig {
+        override_cfg: ColorOverride::default(),
+        version: 1,
+    };
+
+    // 1. 160x120 vs 320x240 with identical 4-quadrant luma pattern -> Diff == 0 everywhere!
+    let make_quad_frame = |w: u32, h: u32| -> DecodedFrame {
+        let mut y = vec![0_u16; (w * h) as usize];
+        for py in 0..h {
+            for px in 0..w {
+                y[(py * w + px) as usize] = match (px < w / 2, py < h / 2) {
+                    (true, true) => 40,
+                    (false, true) => 110,
+                    (true, false) => 170,
+                    (false, false) => 230,
+                };
+            }
+        }
+        make_synthetic_frame(
+            w,
+            h,
+            &y,
+            &vec![128; (w * h) as usize],
+            &vec![128; (w * h) as usize],
+            PlanarYuvFormat::Yuv444p8,
+            ffi::AVCOL_SPC_BT709,
+            ffi::AVCOL_RANGE_JPEG,
+            ffi::AVCHROMA_LOC_LEFT,
+        )
+    };
+    let fa_small = make_quad_frame(160, 120);
+    let fb_large = make_quad_frame(320, 240);
+    let vp_320 = ViewportPixels::from_physical(0, 0, 320, 240, 1.0);
+    let dual_320 = DualViewportTransform::new(
+        Some(FrameGeometry::from_frame(&fa_small)),
+        Some(FrameGeometry::from_frame(&fb_large)),
+        vp_320,
+        DualLayout::Overlay,
+        1.0,
+        [0.0, 0.0],
+    );
+    assert!(dual_320.has_resolution_mismatch());
+
+    let diff_img = run_dual_pass1_and_pass2_bgra8(
+        gpu,
+        &mut renderer,
+        Some((&fa_small, cfg)),
+        Some((&fb_large, cfg)),
+        &dual_320,
+        &ComposeParams {
+            mode: ComposeShaderMode::Diff,
+            diff_boost: 16.0,
+            sampling: SamplingMode::Auto, // defaults to Nearest at 1x in Diff mode!
+            ..Default::default()
+        },
+        wgpu::TextureFormat::Bgra8Unorm,
+        320,
+        240,
+        ClampedRect {
+            x: 0,
+            y: 0,
+            width: 320,
+            height: 240,
+        },
+    );
+    for (i, px) in diff_img.iter().enumerate() {
+        assert_eq!(
+            [px[0], px[1], px[2]],
+            [0, 0, 0],
+            "160x120 vs 320x240 Diff must be 0 at pixel ({},{}): {px:?}",
+            i as u32 % 320,
+            i as u32 / 320
+        );
+    }
+
+    // 2. Odd mismatch 161x121 vs 162x120:
+    //    - Interior [0..161) x [0..120) shares identical white pixels -> Diff == 0 (no 0.5px blur!)
+    //    - Rightmost col x=161 and bottom row y=120 are non-overlapping strips -> NEVER smeared,
+    //      rendered with non-overlap hatch in Diff/LumaDiff and blended against bg_color in OnionSkin!
+    let fa_odd = make_solid_yuv444_8(161, 121, 220, 128, 128);
+    let fb_even = make_solid_yuv444_8(162, 120, 220, 128, 128);
+    let vp_odd = ViewportPixels::from_physical(0, 0, 162, 121, 1.0);
+    let dual_odd = DualViewportTransform::new(
+        Some(FrameGeometry::from_frame(&fa_odd)),
+        Some(FrameGeometry::from_frame(&fb_even)),
+        vp_odd,
+        DualLayout::Overlay,
+        1.0,
+        [0.0, 0.0],
+    );
+    let bg = [0.0, 0.0, 0.0, 1.0];
+    let diff_odd = run_dual_pass1_and_pass2_bgra8(
+        gpu,
+        &mut renderer,
+        Some((&fa_odd, cfg)),
+        Some((&fb_even, cfg)),
+        &dual_odd,
+        &ComposeParams {
+            mode: ComposeShaderMode::Diff,
+            diff_boost: 16.0,
+            bg_color: bg,
+            ..Default::default()
+        },
+        wgpu::TextureFormat::Bgra8Unorm,
+        162,
+        121,
+        ClampedRect {
+            x: 0,
+            y: 0,
+            width: 162,
+            height: 121,
+        },
+    );
+    // Overlap pixel (80, 60) -> exact 0
+    assert_eq!(diff_odd[(60 * 162 + 80) as usize], [0, 0, 0, 255]);
+    // Non-overlapping rightmost col (161, 60) -> non-overlap hatch (non-black, NOT smeared 0 diff!)
+    let strip_px = diff_odd[(60 * 162 + 161) as usize];
+    assert!(
+        strip_px[0] > 10 && strip_px[2] > 10,
+        "non-overlapping strip in Diff must not smear clamped border texels: {strip_px:?}"
+    );
+    // Corner (161, 120) -> outside both -> bg_color (0, 0, 0)
+    assert_eq!(diff_odd[(120 * 162 + 161) as usize], [0, 0, 0, 255]);
+
+    // OnionSkin on non-overlapping strip x=161 must blend B (220) with bg (0) -> ~110 (NOT 220 from smeared A!)
+    let onion_odd = run_dual_pass1_and_pass2_bgra8(
+        gpu,
+        &mut renderer,
+        Some((&fa_odd, cfg)),
+        Some((&fb_even, cfg)),
+        &dual_odd,
+        &ComposeParams {
+            mode: ComposeShaderMode::OnionSkin,
+            onion_opacity: 0.5,
+            bg_color: bg,
+            ..Default::default()
+        },
+        wgpu::TextureFormat::Bgra8Unorm,
+        162,
+        121,
+        ClampedRect {
+            x: 0,
+            y: 0,
+            width: 162,
+            height: 121,
+        },
+    );
+    let overlap_onion = onion_odd[(60 * 162 + 80) as usize];
+    let strip_onion = onion_odd[(60 * 162 + 161) as usize];
+    assert!((i32::from(overlap_onion[0]) - 220).abs() <= 1);
+    assert!(
+        (i32::from(strip_onion[0]) - 110).abs() <= 2,
+        "OnionSkin non-overlap strip smeared clamped A instead of blending with bg: {strip_onion:?}"
+    );
+}
+
+#[test]
+fn pass2_same_frame_zero_diff_8v10_and_rot90_vs_pretransposed() {
+    let Some(gpu) = acquire_gpu() else { return };
+    let _guard = gpu.lock.lock().unwrap();
+    let mut renderer = RendererResources::new(&gpu.device);
+    let cfg = StreamColorConfig {
+        override_cfg: ColorOverride::default(),
+        version: 1,
+    };
+
+    // 1. Same frame on A and B -> Diff == 0 and LumaDiff == 0 even with zoom/pan offset
+    let f = decode_frame_zero("h264_bframes_elst.mp4");
+    let vp_same = ViewportPixels::from_physical(0, 0, 200, 150, 1.0);
+    let dual_same = DualViewportTransform::new(
+        Some(FrameGeometry::from_frame(&f)),
+        Some(FrameGeometry::from_frame(&f)),
+        vp_same,
+        DualLayout::Overlay,
+        1.75,
+        [13.5, -7.25],
+    );
+    for mode in [ComposeShaderMode::Diff, ComposeShaderMode::LumaDiff] {
+        let img = run_dual_pass1_and_pass2_bgra8(
+            gpu,
+            &mut renderer,
+            Some((&f, cfg)),
+            Some((&f, cfg)),
+            &dual_same,
+            &ComposeParams {
+                mode,
+                diff_boost: 16.0,
+                bg_color: [0.0, 0.0, 0.0, 1.0],
+                ..Default::default()
+            },
+            wgpu::TextureFormat::Bgra8Unorm,
+            200,
+            150,
+            ClampedRect {
+                x: 0,
+                y: 0,
+                width: 200,
+                height: 150,
+            },
+        );
+        for (i, px) in img.iter().enumerate() {
+            assert_eq!(
+                [px[0], px[1], px[2]],
+                [0, 0, 0],
+                "same-frame {mode:?} non-zero at px {i}: {px:?}"
+            );
+        }
+    }
+
+    // 2. 8-bit vs 10-bit promoted frame (Y<<2, U<<2, V<<2) -> Diff <= 1 LSB at 8-bit (1x boost)
+    let (w, h) = (32_u32, 16_u32);
+    let mut y8 = vec![0_u16; (w * h) as usize];
+    let mut u8v = vec![0_u16; (w * h) as usize];
+    let mut v8v = vec![0_u16; (w * h) as usize];
+    for py in 0..h {
+        for px in 0..w {
+            let idx = (py * w + px) as usize;
+            y8[idx] = (16 + (px * 219) / (w - 1)) as u16;
+            u8v[idx] = (64 + (py * 128) / (h - 1)) as u16;
+            v8v[idx] = (192 - (px * 128) / (w - 1)) as u16;
+        }
+    }
+    let y10: Vec<u16> = y8.iter().map(|&v| v << 2).collect();
+    let u10: Vec<u16> = u8v.iter().map(|&v| v << 2).collect();
+    let v10: Vec<u16> = v8v.iter().map(|&v| v << 2).collect();
+
+    let f8 = make_synthetic_frame(
+        w,
+        h,
+        &y8,
+        &u8v,
+        &v8v,
+        PlanarYuvFormat::Yuv444p8,
+        ffi::AVCOL_SPC_BT709,
+        ffi::AVCOL_RANGE_MPEG,
+        ffi::AVCHROMA_LOC_LEFT,
+    );
+    let f10 = make_synthetic_frame(
+        w,
+        h,
+        &y10,
+        &u10,
+        &v10,
+        PlanarYuvFormat::Yuv444p10le,
+        ffi::AVCOL_SPC_BT709,
+        ffi::AVCOL_RANGE_MPEG,
+        ffi::AVCHROMA_LOC_LEFT,
+    );
+    let vp_810 = ViewportPixels::from_physical(0, 0, w as i32, h as i32, 1.0);
+    let dual_810 = DualViewportTransform::new(
+        Some(FrameGeometry::from_frame(&f8)),
+        Some(FrameGeometry::from_frame(&f10)),
+        vp_810,
+        DualLayout::Overlay,
+        1.0,
+        [0.0, 0.0],
+    );
+    let diff_810 = run_dual_pass1_and_pass2_bgra8(
+        gpu,
+        &mut renderer,
+        Some((&f8, cfg)),
+        Some((&f10, cfg)),
+        &dual_810,
+        &ComposeParams {
+            mode: ComposeShaderMode::Diff,
+            diff_boost: 1.0,
+            ..Default::default()
+        },
+        wgpu::TextureFormat::Bgra8Unorm,
+        w,
+        h,
+        ClampedRect {
+            x: 0,
+            y: 0,
+            width: w,
+            height: h,
+        },
+    );
+    for (i, px) in diff_810.iter().enumerate() {
+        for c in 0..3 {
+            assert!(
+                px[c] <= 1,
+                "8-bit vs 10-bit promoted Diff exceeded 1 LSB at px {i} ch {c}: {px:?}"
+            );
+        }
+    }
+
+    // 3. Synthetic 4:4:4 frame (32x20) with 90 deg CCW display matrix vs pre-transposed 20x32 copy -> Diff == 0
+    let (rw, rh) = (32_u32, 20_u32);
+    let mut ry = vec![0_u16; (rw * rh) as usize];
+    let mut ru = vec![0_u16; (rw * rh) as usize];
+    let mut rv = vec![0_u16; (rw * rh) as usize];
+    for py in 0..rh {
+        for px in 0..rw {
+            let idx = (py * rw + px) as usize;
+            ry[idx] = (20 + px * 5 + py * 3) as u16;
+            ru[idx] = (40 + px * 4) as u16;
+            rv[idx] = (210 - py * 6) as u16;
+        }
+    }
+    let rot90_ccw = [0, -65536, 0, 65536, 0, 0, 0, 0, 1 << 30];
+    let mut f_rot = make_synthetic_frame(
+        rw,
+        rh,
+        &ry,
+        &ru,
+        &rv,
+        PlanarYuvFormat::Yuv444p8,
+        ffi::AVCOL_SPC_BT709,
+        ffi::AVCOL_RANGE_JPEG,
+        ffi::AVCHROMA_LOC_LEFT,
+    );
+    f_rot.display_matrix = Some(rot90_ccw);
+
+    // Pre-transposed 20x32 copy matching 90 deg CCW: dst(dx, dy) = src(rw - 1 - dy, dx)
+    let (tw, th) = (rh, rw);
+    let mut ty = vec![0_u16; (tw * th) as usize];
+    let mut tu = vec![0_u16; (tw * th) as usize];
+    let mut tv = vec![0_u16; (tw * th) as usize];
+    for dy in 0..th {
+        for dx in 0..tw {
+            let sx = (rw - 1) - dy;
+            let sy = dx;
+            let s_idx = (sy * rw + sx) as usize;
+            let d_idx = (dy * tw + dx) as usize;
+            ty[d_idx] = ry[s_idx];
+            tu[d_idx] = ru[s_idx];
+            tv[d_idx] = rv[s_idx];
+        }
+    }
+    let f_transposed = make_synthetic_frame(
+        tw,
+        th,
+        &ty,
+        &tu,
+        &tv,
+        PlanarYuvFormat::Yuv444p8,
+        ffi::AVCOL_SPC_BT709,
+        ffi::AVCOL_RANGE_JPEG,
+        ffi::AVCHROMA_LOC_LEFT,
+    );
+
+    let vp_rot = ViewportPixels::from_physical(0, 0, tw as i32, th as i32, 1.0);
+    let dual_rot = DualViewportTransform::new(
+        Some(FrameGeometry::from_frame(&f_rot)),
+        Some(FrameGeometry::from_frame(&f_transposed)),
+        vp_rot,
+        DualLayout::Overlay,
+        1.0,
+        [0.0, 0.0],
+    );
+    let diff_rot = run_dual_pass1_and_pass2_bgra8(
+        gpu,
+        &mut renderer,
+        Some((&f_rot, cfg)),
+        Some((&f_transposed, cfg)),
+        &dual_rot,
+        &ComposeParams {
+            mode: ComposeShaderMode::Diff,
+            diff_boost: 16.0,
+            ..Default::default()
+        },
+        wgpu::TextureFormat::Bgra8Unorm,
+        tw,
+        th,
+        ClampedRect {
+            x: 0,
+            y: 0,
+            width: tw,
+            height: th,
+        },
+    );
+    for (i, px) in diff_rot.iter().enumerate() {
+        assert_eq!(
+            [px[0], px[1], px[2]],
+            [0, 0, 0],
+            "90-deg display matrix vs pre-transposed 4:4:4 Diff non-zero at px ({},{}): {px:?}",
+            i as u32 % tw,
+            i as u32 / tw
+        );
+    }
+}
+
+#[test]
+fn pass1_and_pass2_ab_swap_without_stale_cache_hits() {
+    let Some(gpu) = acquire_gpu() else { return };
+    let _guard = gpu.lock.lock().unwrap();
+    let mut renderer = RendererResources::new(&gpu.device);
+
+    // 1. Swap differing resolutions (16x16 red vs 32x32 blue) + differing color overrides
+    let fa = make_solid_yuv444_8(16, 16, 128, 70, 220);
+    let fb = make_solid_yuv444_8(32, 32, 128, 220, 70);
+    let cfg_601 = StreamColorConfig {
+        override_cfg: ColorOverride {
+            matrix: Some(ColorMatrix::Bt601),
+            range: Some(ColorRange::Limited),
+        },
+        version: 1,
+    };
+    let cfg_709 = StreamColorConfig {
+        override_cfg: ColorOverride {
+            matrix: Some(ColorMatrix::Bt709),
+            range: Some(ColorRange::Full),
+        },
+        version: 1, // Intentionally identical numeric version to test override-keyed invalidation!
+    };
+
+    let vp = ViewportPixels::from_physical(0, 0, 32, 32, 1.0);
+    let clip = ClampedRect {
+        x: 0,
+        y: 0,
+        width: 32,
+        height: 32,
+    };
+    let params = ComposeParams {
+        mode: ComposeShaderMode::SplitWipe,
+        split_pos: 0.5,
+        sampling: SamplingMode::Nearest,
+        ..Default::default()
+    };
+
+    let dual_ab = DualViewportTransform::new(
+        Some(FrameGeometry::from_frame(&fa)),
+        Some(FrameGeometry::from_frame(&fb)),
+        vp,
+        DualLayout::Overlay,
+        1.0,
+        [0.0, 0.0],
+    );
+    let before = run_dual_pass1_and_pass2_bgra8(
+        gpu,
+        &mut renderer,
+        Some((&fa, cfg_601)),
+        Some((&fb, cfg_709)),
+        &dual_ab,
+        &params,
+        wgpu::TextureFormat::Bgra8Unorm,
+        32,
+        32,
+        clip,
+    );
+    let left_before = before[16 * 32 + 4];
+    let right_before = before[16 * 32 + 28];
+
+    // Swap A <-> B (including swapping color configs)
+    let dual_ba = DualViewportTransform::new(
+        Some(FrameGeometry::from_frame(&fb)),
+        Some(FrameGeometry::from_frame(&fa)),
+        vp,
+        DualLayout::Overlay,
+        1.0,
+        [0.0, 0.0],
+    );
+    let after = run_dual_pass1_and_pass2_bgra8(
+        gpu,
+        &mut renderer,
+        Some((&fb, cfg_709)),
+        Some((&fa, cfg_601)),
+        &dual_ba,
+        &params,
+        wgpu::TextureFormat::Bgra8Unorm,
+        32,
+        32,
+        clip,
+    );
+    let left_after = after[16 * 32 + 4];
+    let right_after = after[16 * 32 + 28];
+
+    assert_eq!(left_after, right_before, "after swap, left must match old right");
+    assert_eq!(right_after, left_before, "after swap, right must match old left");
+
+    // 2. Same frame generation_id swapped with different ColorOverride and SAME version=1
+    //    must STILL invalidate Pass 1 via `last_color_override`!
+    let p1_runs_before = renderer.pass1_runs(StreamId::A);
+    let dual_same = DualViewportTransform::new(
+        Some(FrameGeometry::from_frame(&fb)),
+        Some(FrameGeometry::from_frame(&fb)),
+        vp,
+        DualLayout::Overlay,
+        1.0,
+        [0.0, 0.0],
+    );
+    let _ = run_dual_pass1_and_pass2_bgra8(
+        gpu,
+        &mut renderer,
+        Some((&fb, cfg_601)), // SAME frame `fb` as already in StreamId::A, SAME version=1, DIFFERENT override!
+        Some((&fb, cfg_709)),
+        &dual_same,
+        &params,
+        wgpu::TextureFormat::Bgra8Unorm,
+        32,
+        32,
+        clip,
+    );
+    assert_eq!(
+        renderer.pass1_runs(StreamId::A),
+        p1_runs_before + 1,
+        "changing ColorOverride with identical (generation_id, version) must still re-run Pass 1"
+    );
+}
+
 
 

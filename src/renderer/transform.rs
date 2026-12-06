@@ -462,6 +462,414 @@ impl ViewportTransform {
     }
 }
 
+/// Coded dimensions, SAR, and display matrix describing one stream's display geometry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FrameGeometry {
+    pub coded_width: u32,
+    pub coded_height: u32,
+    pub sample_aspect_ratio: (u32, u32),
+    pub display_matrix: Option<[i32; 9]>,
+}
+
+impl FrameGeometry {
+    pub fn from_frame(frame: &crate::decoder::types::DecodedFrame) -> Self {
+        Self {
+            coded_width: frame.width,
+            coded_height: frame.height,
+            sample_aspect_ratio: frame.sample_aspect_ratio,
+            display_matrix: frame.display_matrix,
+        }
+    }
+
+    /// Computes `(sar_x, sar_y, orientation, display_width, display_height)` using the exact
+    /// same SAR-before-display-matrix rule as [`ViewportTransform::new`].
+    pub fn resolve(self) -> (f64, f64, DisplayOrientation, f64, f64) {
+        let sar = if self.sample_aspect_ratio.0 > 0 && self.sample_aspect_ratio.1 > 0 {
+            f64::from(self.sample_aspect_ratio.0) / f64::from(self.sample_aspect_ratio.1)
+        } else {
+            1.0
+        };
+        let (sar_x, sar_y) = if sar >= 1.0 {
+            (sar, 1.0)
+        } else {
+            (1.0, 1.0 / sar)
+        };
+        let orientation = DisplayOrientation::from_display_matrix(self.display_matrix);
+        let w_sar = f64::from(self.coded_width.max(1)) * sar_x;
+        let h_sar = f64::from(self.coded_height.max(1)) * sar_y;
+        let (display_width, display_height) = orientation.display_extent(w_sar, h_sar);
+        (sar_x, sar_y, orientation, display_width, display_height)
+    }
+}
+
+/// Layout geometry for dual-stream composition.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DualLayout {
+    /// Streams A and B share one centered reference canvas (Single, SplitWipe, Diff, LumaDiff, OnionSkin, Flicker).
+    Overlay,
+    /// Single-quad Side-by-Side: Stream A centered in left half, Stream B centered in right half.
+    SideBySide,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct StreamPlacement {
+    geom: FrameGeometry,
+    sar_x: f64,
+    sar_y: f64,
+    orientation: DisplayOrientation,
+    display_width: f64,
+    display_height: f64,
+    /// Uniform aspect-preserving contain scale from this stream's display extent into the shared reference canvas.
+    scale: f64,
+    /// Stream center offset relative to the reference canvas center, snapped to whole reference pixels.
+    offset_ref: [f64; 2],
+}
+
+impl StreamPlacement {
+    fn new(geom: FrameGeometry, ref_width: f64, ref_height: f64) -> Self {
+        let (sar_x, sar_y, orientation, display_width, display_height) = geom.resolve();
+        let scale = if display_width > 0.0 && display_height > 0.0 {
+            (ref_width / display_width)
+                .min(ref_height / display_height)
+                .max(1e-6)
+        } else {
+            1.0
+        };
+        let scaled_w = display_width * scale;
+        let scaled_h = display_height * scale;
+        // Snap top-left placement inside [0, ref_w] x [0, ref_h] to whole reference pixels
+        // so odd-vs-even mismatches (e.g. 161x121 vs 162x120) never incur a 0.5 px centering blur.
+        let left_ref = ((ref_width - scaled_w) * 0.5).floor();
+        let top_ref = ((ref_height - scaled_h) * 0.5).floor();
+        let offset_ref = [
+            (left_ref + 0.5 * scaled_w) - 0.5 * ref_width,
+            (top_ref + 0.5 * scaled_h) - 0.5 * ref_height,
+        ];
+        Self {
+            geom,
+            sar_x,
+            sar_y,
+            orientation,
+            display_width,
+            display_height,
+            scale,
+            offset_ref,
+        }
+    }
+
+    /// Maps centered reference-canvas coordinates `(ref_x, ref_y)` to coded UV `[0, 1]^2`.
+    #[inline]
+    fn ref_display_to_coded_uv(&self, ref_xy: [f64; 2]) -> [f64; 2] {
+        let x_d = (ref_xy[0] - self.offset_ref[0]) / self.scale;
+        let y_d = (ref_xy[1] - self.offset_ref[1]) / self.scale;
+        let [p, q] = self.orientation.inverse(x_d, y_d);
+        let w_c = f64::from(self.geom.coded_width.max(1));
+        let h_c = f64::from(self.geom.coded_height.max(1));
+        [
+            (p / self.sar_x + 0.5 * w_c) / w_c,
+            (q / self.sar_y + 0.5 * h_c) / h_c,
+        ]
+    }
+
+    /// Maps centered reference-canvas coordinates `(ref_x, ref_y)` to an integer coded pixel
+    /// index `(x, y)` iff UV lies strictly within `[0, 1) x [0, 1)`.
+    fn ref_display_to_coded_pixel_index(&self, ref_xy: [f64; 2]) -> Option<(u32, u32)> {
+        if self.geom.coded_width == 0 || self.geom.coded_height == 0 {
+            return None;
+        }
+        let [u, v] = self.ref_display_to_coded_uv(ref_xy);
+        if !(0.0..1.0).contains(&u) || !(0.0..1.0).contains(&v) {
+            return None;
+        }
+        let x = (u * f64::from(self.geom.coded_width))
+            .floor()
+            .clamp(0.0, f64::from(self.geom.coded_width - 1)) as u32;
+        let y = (v * f64::from(self.geom.coded_height))
+            .floor()
+            .clamp(0.0, f64::from(self.geom.coded_height - 1)) as u32;
+        Some((x, y))
+    }
+
+    /// Produces the exact 2D GPU affine from full-viewport pixel center `pos.xy` to this stream's
+    /// coded UV, given the reference canvas center `(ref_cx, ref_cy)` in viewport-local physical px.
+    fn to_gpu_affine(
+        self,
+        viewport: ViewportPixels,
+        ref_cx: f64,
+        ref_cy: f64,
+        zoom: f64,
+    ) -> GpuViewportAffine {
+        let w_c = f64::from(self.geom.coded_width.max(1));
+        let h_c = f64::from(self.geom.coded_height.max(1));
+        let stream_cx = ref_cx + self.offset_ref[0] * zoom;
+        let stream_cy = ref_cy + self.offset_ref[1] * zoom;
+        let inv_z = 1.0 / (zoom * self.scale);
+
+        let du_dfx = (self.orientation.inv_a * inv_z) / (self.sar_x * w_c);
+        let du_dfy = (self.orientation.inv_c * inv_z) / (self.sar_x * w_c);
+        let dv_dfx = (self.orientation.inv_b * inv_z) / (self.sar_y * h_c);
+        let dv_dfy = (self.orientation.inv_d * inv_z) / (self.sar_y * h_c);
+
+        let u0 = 0.5 - du_dfx * stream_cx - du_dfy * stream_cy;
+        let v0 = 0.5 - dv_dfx * stream_cx - dv_dfy * stream_cy;
+
+        GpuViewportAffine {
+            viewport_origin_px: [viewport.left_px as f32, viewport.top_px as f32],
+            uv_origin: [u0 as f32, v0 as f32],
+            uv_row0: [du_dfx as f32, du_dfy as f32],
+            uv_row1: [dv_dfx as f32, dv_dfy as f32],
+        }
+    }
+}
+
+/// Paired optional coded pixel coordinates `(stream_a, stream_b)` returned by [`DualViewportTransform`].
+pub type CodedPixelPair = (Option<(u32, u32)>, Option<(u32, u32)>);
+
+/// Paired optional oriented display extents `(stream_a, stream_b)` in square display pixels.
+pub type DisplayExtentPair = (Option<(f64, f64)>, Option<(f64, f64)>);
+
+/// Shared single-source-of-truth dual-stream coordinate transform used identically by Pass 2
+/// comparison shaders (`compose.wgsl`) and the CPU Dual Cursor Pixel Probe (`probe.rs`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DualViewportTransform {
+    stream_a: Option<StreamPlacement>,
+    stream_b: Option<StreamPlacement>,
+    /// Shared reference oriented display extent `(max(W_a, W_b), max(H_a, H_b))`.
+    pub ref_width: f64,
+    pub ref_height: f64,
+    pub viewport: ViewportPixels,
+    pub layout: DualLayout,
+    /// Physical viewport pixels per reference display pixel (`1.0` == physical `1:1` on reference canvas).
+    pub zoom: f64,
+    /// Pan offset of the reference canvas center relative to viewport (or half-viewport) center in physical px.
+    pub pan_px: [f64; 2],
+}
+
+impl DualViewportTransform {
+    /// Builds a [`DualViewportTransform`] for one or two streams on a shared reference canvas.
+    pub fn new(
+        geom_a: Option<FrameGeometry>,
+        geom_b: Option<FrameGeometry>,
+        viewport: ViewportPixels,
+        layout: DualLayout,
+        zoom: f64,
+        pan_px: [f64; 2],
+    ) -> Self {
+        let ext_a = geom_a.map(|g| {
+            let (_, _, _, w, h) = g.resolve();
+            (w, h)
+        });
+        let ext_b = geom_b.map(|g| {
+            let (_, _, _, w, h) = g.resolve();
+            (w, h)
+        });
+
+        let (ref_width, ref_height) = match (ext_a, ext_b) {
+            (Some((wa, ha)), Some((wb, hb))) => (wa.max(wb), ha.max(hb)),
+            (Some((w, h)), None) | (None, Some((w, h))) => (w, h),
+            (None, None) => (1.0, 1.0),
+        };
+
+        let safe_zoom = if zoom.is_finite() && zoom > 1e-6 {
+            zoom
+        } else {
+            1.0
+        };
+
+        let stream_a = geom_a.map(|g| StreamPlacement::new(g, ref_width, ref_height));
+        let stream_b = geom_b.map(|g| StreamPlacement::new(g, ref_width, ref_height));
+
+        Self {
+            stream_a,
+            stream_b,
+            ref_width,
+            ref_height,
+            viewport,
+            layout,
+            zoom: safe_zoom,
+            pan_px,
+        }
+    }
+
+    /// Returns `true` when both streams are present and differ in coded dimensions or oriented display extent.
+    pub fn has_resolution_mismatch(&self) -> bool {
+        let (Some(a), Some(b)) = (self.stream_a, self.stream_b) else {
+            return false;
+        };
+        a.geom.coded_width != b.geom.coded_width
+            || a.geom.coded_height != b.geom.coded_height
+            || (a.display_width - b.display_width).abs() > 0.5
+            || (a.display_height - b.display_height).abs() > 0.5
+    }
+
+    /// Oriented display extents `(W_a, H_a)` and `(W_b, H_b)` for banners/HUD readouts.
+    pub fn display_extents(&self) -> DisplayExtentPair {
+        (
+            self.stream_a.map(|s| (s.display_width, s.display_height)),
+            self.stream_b.map(|s| (s.display_width, s.display_height)),
+        )
+    }
+
+    /// Uniform contain scales `(scale_a, scale_b)` applied onto the shared reference canvas.
+    pub fn stream_scales(&self) -> (Option<f64>, Option<f64>) {
+        (self.stream_a.map(|s| s.scale), self.stream_b.map(|s| s.scale))
+    }
+
+    /// Horizontal split position in viewport-local physical pixels for [`DualLayout::SideBySide`].
+    #[inline]
+    pub fn side_by_side_split_px(&self) -> f64 {
+        f64::from(self.viewport.width_px / 2)
+    }
+
+    /// Computes the zoom factor that fits the reference canvas inside the full viewport
+    /// (overlay modes) or inside one half-viewport (`SideBySide`).
+    pub fn fit_zoom(&self) -> f64 {
+        let avail_w = match self.layout {
+            DualLayout::Overlay => f64::from(self.viewport.width_px),
+            DualLayout::SideBySide => f64::from(self.viewport.width_px / 2),
+        };
+        let avail_h = f64::from(self.viewport.height_px);
+        if avail_w <= 0.0 || avail_h <= 0.0 || self.ref_width <= 0.0 || self.ref_height <= 0.0 {
+            return 1.0;
+        }
+        (avail_w / self.ref_width)
+            .min(avail_h / self.ref_height)
+            .max(1e-6)
+    }
+
+    /// Converts an egui logical point `(pt_x, pt_y)` to the physical framebuffer pixel `(ix, iy)`.
+    #[inline]
+    pub fn screen_pt_to_framebuffer_pixel(&self, pt_x: f32, pt_y: f32) -> [i32; 2] {
+        let ppp = f64::from(self.viewport.pixels_per_point);
+        [
+            (f64::from(pt_x) * ppp).floor() as i32,
+            (f64::from(pt_y) * ppp).floor() as i32,
+        ]
+    }
+
+    /// Converts an egui logical point `(pt_x, pt_y)` to the exact physical pixel center (`floor + 0.5`)
+    /// in viewport-local physical pixels, matching WGSL `@builtin(position).xy - viewport_origin_px`.
+    #[inline]
+    pub fn screen_pt_to_viewport_px_center(&self, pt_x: f32, pt_y: f32) -> [f64; 2] {
+        let fb = self.screen_pt_to_framebuffer_pixel(pt_x, pt_y);
+        [
+            (f64::from(fb[0]) + 0.5) - f64::from(self.viewport.left_px),
+            (f64::from(fb[1]) + 0.5) - f64::from(self.viewport.top_px),
+        ]
+    }
+
+    /// Converts an egui logical point `(pt_x, pt_y)` continuously to viewport-local physical pixels.
+    #[inline]
+    pub fn screen_pt_to_viewport_px_continuous(&self, pt_x: f32, pt_y: f32) -> [f64; 2] {
+        let ppp = f64::from(self.viewport.pixels_per_point);
+        [
+            f64::from(pt_x) * ppp - f64::from(self.viewport.left_px),
+            f64::from(pt_y) * ppp - f64::from(self.viewport.top_px),
+        ]
+    }
+
+    /// Active pane center `(base_cx, base_cy)` (without `pan_px`) for a given viewport-local X coordinate.
+    #[inline]
+    fn pane_base_center(&self, vp_x: f64) -> [f64; 2] {
+        let cy = 0.5 * f64::from(self.viewport.height_px);
+        match self.layout {
+            DualLayout::Overlay => [0.5 * f64::from(self.viewport.width_px), cy],
+            DualLayout::SideBySide => {
+                let left_w = f64::from(self.viewport.width_px / 2);
+                let right_w = f64::from(self.viewport.width_px) - left_w;
+                if vp_x < left_w {
+                    [0.5 * left_w, cy]
+                } else {
+                    [left_w + 0.5 * right_w, cy]
+                }
+            }
+        }
+    }
+
+    /// Maps a viewport-local physical pixel coordinate `(fx, fy)` to centered reference-canvas
+    /// coordinates `(ref_x, ref_y)`. In `SideBySide` mode, both left and right halves map cleanly
+    /// into the same logical reference canvas so Dual Pixel Probe reads both streams under the cursor.
+    #[inline]
+    pub fn viewport_px_to_ref_display(&self, vp_px: [f64; 2]) -> [f64; 2] {
+        let base = self.pane_base_center(vp_px[0]);
+        [
+            (vp_px[0] - base[0] - self.pan_px[0]) / self.zoom,
+            (vp_px[1] - base[1] - self.pan_px[1]) / self.zoom,
+        ]
+    }
+
+    /// Maps a viewport-local physical pixel center `(fx, fy)` to coded integer pixel indices
+    /// `(coded_a, coded_b)` for both streams using the exact shared reference transform.
+    pub fn viewport_px_to_coded_pixels(&self, vp_px: [f64; 2]) -> CodedPixelPair {
+        let ref_xy = self.viewport_px_to_ref_display(vp_px);
+        let a = self
+            .stream_a
+            .and_then(|s| s.ref_display_to_coded_pixel_index(ref_xy));
+        let b = self
+            .stream_b
+            .and_then(|s| s.ref_display_to_coded_pixel_index(ref_xy));
+        (a, b)
+    }
+
+    /// Maps an egui logical cursor point `(pt_x, pt_y)` (snapped to framebuffer pixel center `+0.5`)
+    /// to coded integer pixel indices `(coded_a, coded_b)` for both streams.
+    pub fn screen_pt_to_coded_pixels(&self, pt_x: f32, pt_y: f32) -> CodedPixelPair {
+        let vp_px = self.screen_pt_to_viewport_px_center(pt_x, pt_y);
+        self.viewport_px_to_coded_pixels(vp_px)
+    }
+
+    /// Updates `self.zoom` and `self.pan_px` so that the reference image point currently underneath
+    /// `cursor_vp_px` stays fixed at `cursor_vp_px` (in both Overlay and SideBySide layouts).
+    pub fn zoom_about_viewport_px(&mut self, cursor_vp_px: [f64; 2], new_zoom: f64) {
+        if !new_zoom.is_finite() || new_zoom <= 1e-6 {
+            return;
+        }
+        let base = self.pane_base_center(cursor_vp_px[0]);
+        let ratio = new_zoom / self.zoom;
+        self.pan_px[0] =
+            (cursor_vp_px[0] - base[0]) - ((cursor_vp_px[0] - base[0]) - self.pan_px[0]) * ratio;
+        self.pan_px[1] =
+            (cursor_vp_px[1] - base[1]) - ((cursor_vp_px[1] - base[1]) - self.pan_px[1]) * ratio;
+        self.zoom = new_zoom;
+    }
+
+    /// Produces exact Pass 2 GPU affines `(affine_a, affine_b)` relative to the full viewport origin.
+    pub fn to_gpu_affines(&self) -> (GpuViewportAffine, GpuViewportAffine) {
+        let cy = 0.5 * f64::from(self.viewport.height_px) + self.pan_px[1];
+        let (cx_a, cx_b) = match self.layout {
+            DualLayout::Overlay => {
+                let cx = 0.5 * f64::from(self.viewport.width_px) + self.pan_px[0];
+                (cx, cx)
+            }
+            DualLayout::SideBySide => {
+                let left_w = f64::from(self.viewport.width_px / 2);
+                let right_w = f64::from(self.viewport.width_px) - left_w;
+                (
+                    0.5 * left_w + self.pan_px[0],
+                    left_w + 0.5 * right_w + self.pan_px[0],
+                )
+            }
+        };
+
+        let zero = GpuViewportAffine {
+            viewport_origin_px: [self.viewport.left_px as f32, self.viewport.top_px as f32],
+            uv_origin: [-1.0, -1.0],
+            uv_row0: [0.0, 0.0],
+            uv_row1: [0.0, 0.0],
+        };
+
+        let aff_a = self
+            .stream_a
+            .map(|s| s.to_gpu_affine(self.viewport, cx_a, cy, self.zoom))
+            .unwrap_or(zero);
+        let aff_b = self
+            .stream_b
+            .map(|s| s.to_gpu_affine(self.viewport, cx_b, cy, self.zoom))
+            .unwrap_or(zero);
+        (aff_a, aff_b)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -602,5 +1010,121 @@ mod tests {
                 height: 20,
             })
         );
+    }
+
+    #[test]
+    fn dual_transform_snaps_mismatched_161x121_vs_162x120_to_whole_pixels() {
+        let ga = FrameGeometry {
+            coded_width: 161,
+            coded_height: 121,
+            sample_aspect_ratio: (1, 1),
+            display_matrix: None,
+        };
+        let gb = FrameGeometry {
+            coded_width: 162,
+            coded_height: 120,
+            sample_aspect_ratio: (1, 1),
+            display_matrix: None,
+        };
+        let vp = ViewportPixels::from_physical(0, 0, 162, 121, 1.0);
+        let dual = DualViewportTransform::new(
+            Some(ga),
+            Some(gb),
+            vp,
+            DualLayout::Overlay,
+            1.0,
+            [0.0, 0.0],
+        );
+
+        assert!(dual.has_resolution_mismatch());
+        assert_eq!((dual.ref_width, dual.ref_height), (162.0, 121.0));
+
+        // Verify exact whole-pixel alignment (zero 0.5px centering blur!) across overlap [0..161) x [0..120)
+        let (aff_a, aff_b) = dual.to_gpu_affines();
+        for &(ix, iy) in &[(0_u32, 0_u32), (80, 60), (160, 119)] {
+            let frag = [ix as f32 + 0.5, iy as f32 + 0.5];
+            let uv_a = aff_a.eval_frag_pos(frag);
+            let uv_b = aff_b.eval_frag_pos(frag);
+            let ca_x = f64::from(uv_a[0]) * 161.0;
+            let ca_y = f64::from(uv_a[1]) * 121.0;
+            let cb_x = f64::from(uv_b[0]) * 162.0;
+            let cb_y = f64::from(uv_b[1]) * 120.0;
+            assert!(
+                (ca_x - (f64::from(ix) + 0.5)).abs() < 1e-4
+                    && (ca_y - (f64::from(iy) + 0.5)).abs() < 1e-4,
+                "A misaligned at ({ix},{iy}): ({ca_x}, {ca_y})"
+            );
+            assert!(
+                (cb_x - (f64::from(ix) + 0.5)).abs() < 1e-4
+                    && (cb_y - (f64::from(iy) + 0.5)).abs() < 1e-4,
+                "B misaligned at ({ix},{iy}): ({cb_x}, {cb_y})"
+            );
+            assert_eq!(
+                dual.viewport_px_to_coded_pixels([f64::from(ix) + 0.5, f64::from(iy) + 0.5]),
+                (Some((ix, iy)), Some((ix, iy)))
+            );
+        }
+
+        // Non-overlapping rightmost column x=161: A out of bounds, B valid
+        assert_eq!(
+            dual.viewport_px_to_coded_pixels([161.5, 50.5]),
+            (None, Some((161, 50)))
+        );
+        // Non-overlapping bottommost row y=120: A valid, B out of bounds
+        assert_eq!(
+            dual.viewport_px_to_coded_pixels([50.5, 120.5]),
+            (Some((50, 120)), None)
+        );
+        // Bottom-right corner (161, 120): both out of bounds
+        assert_eq!(
+            dual.viewport_px_to_coded_pixels([161.5, 120.5]),
+            (None, None)
+        );
+    }
+
+    #[test]
+    fn dual_transform_scales_160x120_to_320x240_and_aligns_side_by_side() {
+        let ga = FrameGeometry {
+            coded_width: 160,
+            coded_height: 120,
+            sample_aspect_ratio: (1, 1),
+            display_matrix: None,
+        };
+        let gb = FrameGeometry {
+            coded_width: 320,
+            coded_height: 240,
+            sample_aspect_ratio: (1, 1),
+            display_matrix: None,
+        };
+        let vp = ViewportPixels::from_physical(10, 20, 640, 240, 1.0);
+        let dual = DualViewportTransform::new(
+            Some(ga),
+            Some(gb),
+            vp,
+            DualLayout::SideBySide,
+            1.0,
+            [0.0, 0.0],
+        );
+
+        assert!(dual.has_resolution_mismatch());
+        assert_eq!(dual.stream_scales(), (Some(2.0), Some(1.0)));
+        assert!((dual.fit_zoom() - 1.0).abs() < 1e-9);
+
+        // Hovering left half center (vp_x = 160.5, vp_y = 120.5) must probe center of BOTH A and B!
+        let (pa_left, pb_left) = dual.viewport_px_to_coded_pixels([160.5, 120.5]);
+        assert_eq!(pa_left, Some((80, 60)));
+        assert_eq!(pb_left, Some((160, 120)));
+
+        // Hovering right half center (vp_x = 480.5, vp_y = 120.5) must probe the exact same pair!
+        let (pa_right, pb_right) = dual.viewport_px_to_coded_pixels([480.5, 120.5]);
+        assert_eq!(pa_right, Some((80, 60)));
+        assert_eq!(pb_right, Some((160, 120)));
+
+        // Verify GPU affines match the left/right panes
+        let (aff_a, aff_b) = dual.to_gpu_affines();
+        let uv_a = aff_a.eval_frag_pos([10.0 + 160.5, 20.0 + 120.5]);
+        let uv_b = aff_b.eval_frag_pos([10.0 + 480.5, 20.0 + 120.5]);
+        assert!((uv_a[0] - (80.25 / 160.0)).abs() < 1e-4);
+        assert!((uv_b[0] - (160.5 / 320.0)).abs() < 1e-4);
     }
 }

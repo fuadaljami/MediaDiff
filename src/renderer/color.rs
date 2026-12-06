@@ -5,7 +5,7 @@ use std::ffi::CStr;
 
 use rsmpeg::ffi;
 
-use crate::decoder::types::{ColorSource, FrameColorInfo, PlanarYuvFormat};
+use crate::decoder::types::{ColorSource, DecodedFrame, FrameColorInfo, FramePlanes, PlanarYuvFormat};
 
 /// Supported YCbCr -> R'G'B' conversion matrices.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -210,6 +210,86 @@ pub fn resolve_color_params(
     }
 }
 
+/// Resolves effective color parameters for a concrete [`DecodedFrame`].
+///
+/// Forces auto/default overrides on CPU `swscale` RGBA8 fallback frames (already converted
+/// to RGB) and suppresses the `unsupported matrix (gbr)` warning on RGB fallback frames
+/// (such as `still_rgb24.png`, where `AVCOL_SPC_RGB` is expected).
+pub fn resolve_color_params_for_frame(
+    frame: &DecodedFrame,
+    override_cfg: ColorOverride,
+) -> ResolvedColorParams {
+    let is_rgba_fallback = matches!(frame.planes, FramePlanes::Rgba8Fallback { .. });
+    let effective_override = if is_rgba_fallback {
+        ColorOverride::default()
+    } else {
+        override_cfg
+    };
+    let mut resolved = resolve_color_params(&frame.color_info, effective_override);
+    if is_rgba_fallback && frame.color_info.color_space == ffi::AVCOL_SPC_RGB {
+        resolved.unsupported_matrix_warning = None;
+    }
+    resolved
+}
+
+fn av_color_primaries_name(pri: ffi::AVColorPrimaries) -> String {
+    unsafe {
+        let ptr = ffi::av_color_primaries_name(pri);
+        if ptr.is_null() {
+            format!("unknown({pri})")
+        } else {
+            CStr::from_ptr(ptr).to_string_lossy().into_owned()
+        }
+    }
+}
+
+/// Returns a human-readable warning when Stream A and Stream B carry differing transfer
+/// characteristics (e.g. PQ/HLG vs SDR) or color primaries (e.g. BT.2020 vs BT.709),
+/// so Diff / Luma Diff modes never silently compare incompatible color spaces.
+pub fn diff_color_space_mismatch_warning(
+    a: &FrameColorInfo,
+    b: &FrameColorInfo,
+) -> Option<String> {
+    let mut parts = Vec::new();
+
+    let trc_a = a.color_transfer;
+    let trc_b = b.color_transfer;
+    let trc_differs = trc_a != trc_b
+        && (a.is_hdr_transfer()
+            || b.is_hdr_transfer()
+            || (trc_a != ffi::AVCOL_TRC_UNSPECIFIED && trc_b != ffi::AVCOL_TRC_UNSPECIFIED));
+    if trc_differs {
+        parts.push(format!(
+            "transfer A={} vs B={}",
+            av_color_transfer_name(trc_a),
+            av_color_transfer_name(trc_b)
+        ));
+    }
+
+    let pri_a = a.color_primaries;
+    let pri_b = b.color_primaries;
+    let pri_differs = pri_a != pri_b
+        && ((pri_a != ffi::AVCOL_PRI_UNSPECIFIED && pri_b != ffi::AVCOL_PRI_UNSPECIFIED)
+            || pri_a == ffi::AVCOL_PRI_BT2020
+            || pri_b == ffi::AVCOL_PRI_BT2020);
+    if pri_differs {
+        parts.push(format!(
+            "primaries A={} vs B={}",
+            av_color_primaries_name(pri_a),
+            av_color_primaries_name(pri_b)
+        ));
+    }
+
+    if parts.is_empty() {
+        None
+    } else {
+        Some(format!(
+            "Color space mismatch ({}) — pixel diffs compare unaligned transfer/gamut values",
+            parts.join("; ")
+        ))
+    }
+}
+
 /// Computes `(chroma_scale_x, chroma_scale_y, chroma_offset_x, chroma_offset_y)` mapping
 /// integer luma coordinates `(x, y)` to chroma texel-center index space:
 /// `c = vec2(x, y) * scale + offset`.
@@ -321,5 +401,64 @@ mod tests {
             assert_eq!(overridden.matrix_provenance, ColorProvenance::Override);
             assert!(overridden.unsupported_matrix_warning.is_none());
         }
+    }
+
+    #[test]
+    fn suppresses_gbr_warning_only_on_rgb_fallback_frames() {
+        use crate::decoder::types::{DecodedFrame, FramePlanes, PictureType};
+
+        let mut base = DecodedFrame {
+            frame_index: 0,
+            raw_pts: 0,
+            pts_ns: 0,
+            duration_ns: None,
+            width: 2,
+            height: 2,
+            sample_aspect_ratio: (1, 1),
+            planes: FramePlanes::Rgba8Fallback {
+                rgba: vec![0; 16],
+                source_pix_fmt: "rgb24".to_string(),
+                swscale_used: true,
+            },
+            pict_type: PictureType::I,
+            packet_size: None,
+            color_info: sample_color_info(ffi::AVCOL_SPC_RGB),
+            display_matrix: None,
+            generation_id: 1,
+        };
+
+        // RGB fallback with AVCOL_SPC_RGB (gbr) suppresses the warning
+        let rgb_res = resolve_color_params_for_frame(&base, ColorOverride::default());
+        assert!(rgb_res.unsupported_matrix_warning.is_none());
+
+        // Planar YUV frame tagged AVCOL_SPC_RGB must still emit the warning
+        base.planes = FramePlanes::PlanarYuv {
+            format: PlanarYuvFormat::Yuv444p8,
+            y: vec![128; 4],
+            u: vec![128; 4],
+            v: vec![128; 4],
+        };
+        let yuv_res = resolve_color_params_for_frame(&base, ColorOverride::default());
+        assert!(yuv_res.unsupported_matrix_warning.is_some());
+    }
+
+    #[test]
+    fn detects_transfer_and_primaries_mismatch_for_diff_modes() {
+        let sdr_709 = sample_color_info(ffi::AVCOL_SPC_BT709);
+        assert!(diff_color_space_mismatch_warning(&sdr_709, &sdr_709).is_none());
+
+        // SDR tagged vs SDR untagged should not spam a false warning
+        let mut sdr_untagged = sdr_709;
+        sdr_untagged.color_transfer = ffi::AVCOL_TRC_UNSPECIFIED;
+        sdr_untagged.color_primaries = ffi::AVCOL_PRI_UNSPECIFIED;
+        assert!(diff_color_space_mismatch_warning(&sdr_709, &sdr_untagged).is_none());
+
+        // PQ HDR vs SDR must warn
+        let mut hdr_pq = sdr_709;
+        hdr_pq.color_transfer = ffi::AVCOL_TRC_SMPTE2084;
+        hdr_pq.color_primaries = ffi::AVCOL_PRI_BT2020;
+        let warn = diff_color_space_mismatch_warning(&hdr_pq, &sdr_untagged)
+            .expect("PQ/BT.2020 vs SDR must emit warning");
+        assert!(warn.contains("smpte2084") && warn.contains("bt2020"), "{warn}");
     }
 }
