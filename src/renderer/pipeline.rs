@@ -659,18 +659,32 @@ impl RendererResources {
             self.rebuild_compose_bind_group(device);
         }
 
-        let st = self.streams[idx].as_mut().expect("stream state allocated");
-        let needs_upload = st.last_generation_id != frame.generation_id;
-        let needs_pass1 = needs_upload
-            || st.last_color_params_version != color_params_version
-            || st.last_color_override != effective_override;
+        let (needs_upload, needs_pass1) = {
+            let st = self.streams[idx].as_ref().expect("stream state allocated");
+            let upload = st.last_generation_id != frame.generation_id;
+            let pass1 = upload
+                || st.last_color_params_version != color_params_version
+                || st.last_color_override != effective_override;
+            (upload, pass1)
+        };
 
         if needs_upload {
-            upload_frame_planes(queue, &st.source_textures, frame)?;
+            let upload_res = {
+                let st = self.streams[idx].as_ref().expect("stream state allocated");
+                upload_frame_planes(queue, &st.source_textures, frame)
+            };
+            if let Err(msg) = upload_res {
+                self.streams[idx] = None;
+                self.rebuild_compose_bind_group(device);
+                self.last_errors[idx] = Some(msg.clone());
+                return Err(msg);
+            }
+            let st = self.streams[idx].as_mut().expect("stream state allocated");
             st.last_generation_id = frame.generation_id;
             self.texture_uploads[idx] += 1;
         }
 
+        let st = self.streams[idx].as_mut().expect("stream state allocated");
         if needs_pass1 {
             let uniforms = build_convert_uniforms(frame, &resolved);
             queue.write_buffer(&st.convert_uniform_buf, 0, bytemuck::bytes_of(&uniforms));

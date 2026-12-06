@@ -363,8 +363,14 @@ impl SwsFallbackState {
             .checked_mul(height)
             .context("RGBA buffer size overflow")?;
         let mut rgba = vec![0u8; total];
-        let dst_ptrs = [rgba.as_mut_ptr()];
-        let dst_strides = [i32::try_from(dst_stride).context("RGBA stride exceeds i32")?];
+        let stride_i32 = i32::try_from(dst_stride).context("RGBA stride exceeds i32")?;
+        let dst_ptrs = [
+            rgba.as_mut_ptr(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        ];
+        let dst_strides = [stride_i32, 0, 0, 0];
 
         unsafe {
             state
@@ -676,6 +682,83 @@ mod tests {
                 && (center_601[1] as i32 - 91).abs() <= 3
                 && (center_601[2] as i32 - 41).abs() <= 3,
             "BT.601 full swscale center pixel out of 3-LSB tolerance: {center_601:?}"
+        );
+    }
+
+    #[test]
+    fn sws_fallback_convert_to_rgba_handles_rgb24_and_12bit_with_4_plane_arrays() {
+        // 1. Packed non-native RGB24 -> RGBA8 via SwsFallbackState::convert_to_rgba
+        let mut rgb_frame = AVFrame::new();
+        rgb_frame.set_width(8);
+        rgb_frame.set_height(6);
+        rgb_frame.set_format(ffi::AV_PIX_FMT_RGB24);
+        rgb_frame.get_buffer(1).expect("av_frame_get_buffer rgb24");
+        unsafe {
+            let raw = rgb_frame.as_mut_ptr();
+            for row in 0..6 {
+                let row_ptr = (*raw).data[0].offset(row * (*raw).linesize[0] as isize);
+                let slice = std::slice::from_raw_parts_mut(row_ptr, 8 * 3);
+                for px in slice.as_chunks_mut::<3>().0 {
+                    px[0] = 42;
+                    px[1] = 128;
+                    px[2] = 210;
+                }
+            }
+        }
+        let color_info = FrameColorInfo::from_frame(&rgb_frame, false);
+        let mut sws = None;
+        let rgba = SwsFallbackState::convert_to_rgba(&mut sws, &rgb_frame, 8, 6, &color_info)
+            .expect("RGB24 -> RGBA8 sws_scale");
+        assert_eq!(rgba.len(), 8 * 6 * 4);
+        for &px in rgba.as_chunks::<4>().0 {
+            assert_eq!(px, [42, 128, 210, 255]);
+        }
+
+        // 2. Non-native planar 12-bit YUV420P12LE -> RGBA8 reusing the same SwsFallbackState slot
+        let mut yuv12 = AVFrame::new();
+        yuv12.set_width(8);
+        yuv12.set_height(6);
+        yuv12.set_format(ffi::AV_PIX_FMT_YUV420P12LE);
+        yuv12.get_buffer(1).expect("av_frame_get_buffer yuv420p12le");
+        unsafe {
+            let raw = yuv12.as_mut_ptr();
+            (*raw).colorspace = ffi::AVCOL_SPC_BT709;
+            (*raw).color_range = ffi::AVCOL_RANGE_MPEG;
+            // Neutral mid-gray in 12-bit limited: Y=2048, U=2048, V=2048
+            for row in 0..6 {
+                let y_ptr = (*raw).data[0].offset(row * (*raw).linesize[0] as isize) as *mut u16;
+                for x in 0..8 {
+                    *y_ptr.add(x) = 2048u16.to_le();
+                }
+            }
+            for plane in [1usize, 2usize] {
+                for row in 0..3 {
+                    let c_ptr =
+                        (*raw).data[plane].offset(row * (*raw).linesize[plane] as isize) as *mut u16;
+                    for x in 0..4 {
+                        *c_ptr.add(x) = 2048u16.to_le();
+                    }
+                }
+            }
+        }
+        let (planes, _) = copy_avframe(&yuv12, &mut sws).expect("YUV420P12LE -> RGBA8 fallback");
+        let FramePlanes::Rgba8Fallback {
+            rgba: rgba12,
+            swscale_used,
+            ..
+        } = planes
+        else {
+            panic!("expected Rgba8Fallback for YUV420P12LE");
+        };
+        assert!(swscale_used);
+        assert_eq!(rgba12.len(), 8 * 6 * 4);
+        let center = &rgba12[(3 * 8 + 4) * 4..(3 * 8 + 4) * 4 + 4];
+        // Neutral gray: R ~= G ~= B around ~130, alpha == 255
+        assert!(
+            (center[0] as i32 - center[1] as i32).abs() <= 2
+                && (center[1] as i32 - center[2] as i32).abs() <= 2
+                && center[3] == 255,
+            "unexpected YUV420P12LE neutral gray RGBA pixel: {center:?}"
         );
     }
 }

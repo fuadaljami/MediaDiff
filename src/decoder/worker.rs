@@ -11,7 +11,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 
 use anyhow::{Context, Result};
-use rsmpeg::avcodec::{AVCodec, AVCodecContext};
+use rsmpeg::avcodec::{AVCodec, AVCodecContext, AVPacket};
 use rsmpeg::avformat::AVFormatContextInput;
 use rsmpeg::avutil::AVFrame;
 use rsmpeg::error::RsmpegError;
@@ -107,7 +107,6 @@ enum NextWork {
     Seek(SeekRequest),
     Advance(AdvanceRequest),
     SupersededOnly,
-    Shutdown,
 }
 
 /// Handle to a running single-stream decoder `std::thread`.
@@ -118,7 +117,7 @@ pub struct DecoderWorker {
     shutdown_flag: Arc<AtomicBool>,
     decoded_frames: Arc<AtomicU64>,
     keyframe_seeks: Arc<AtomicU64>,
-    events_rx: Receiver<WorkerEvent>,
+    events_rx: Option<Receiver<WorkerEvent>>,
     indexer_ref: Arc<BackgroundIndexer>,
     handle: Option<JoinHandle<()>>,
 }
@@ -230,7 +229,7 @@ impl DecoderWorker {
                 shutdown_flag,
                 decoded_frames,
                 keyframe_seeks,
-                events_rx: rx,
+                events_rx: Some(rx),
                 indexer_ref,
                 handle: Some(handle),
             }),
@@ -297,7 +296,7 @@ impl DecoderWorker {
         self.latest_seek_epoch.store(epoch, Ordering::Release);
         {
             let (lock, cv) = &*self.cmd;
-            let mut st = lock.lock().unwrap();
+            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(old) = st.pending_seek.replace(SeekRequest { target, epoch }) {
                 st.superseded_epochs.push(old.epoch);
             }
@@ -313,7 +312,7 @@ impl DecoderWorker {
     /// Submits a sequential 1-frame advance command (not coalesced with other advances).
     pub fn submit_advance(&self, epoch: u64) {
         let (lock, cv) = &*self.cmd;
-        let mut st = lock.lock().unwrap();
+        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
         st.pending_advances.push_back(AdvanceRequest { epoch });
         cv.notify_one();
     }
@@ -321,13 +320,15 @@ impl DecoderWorker {
     /// Receives the next [`WorkerEvent`] from the bounded notification channel.
     pub fn recv_event(&self) -> Result<WorkerEvent> {
         self.events_rx
+            .as_ref()
+            .context("decoder worker event channel closed")?
             .recv()
             .context("decoder worker event channel closed")
     }
 
     /// Non-blocking poll for the next [`WorkerEvent`].
     pub fn try_recv_event(&self) -> Option<WorkerEvent> {
-        self.events_rx.try_recv().ok()
+        self.events_rx.as_ref().and_then(|rx| rx.try_recv().ok())
     }
 
     /// Blocks until the reply for `target_epoch` arrives (discarding earlier epochs if any).
@@ -346,7 +347,7 @@ impl DecoderWorker {
     /// so multiple rapid seeks can be queued before the worker wakes up.
     pub fn set_dispatch_paused(&self, paused: bool) {
         let (lock, cv) = &*self.cmd;
-        let mut st = lock.lock().unwrap();
+        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
         st.dispatch_paused = paused;
         if !paused {
             cv.notify_one();
@@ -360,11 +361,14 @@ impl Drop for DecoderWorker {
         self.indexer_ref.cancel();
         {
             let (lock, cv) = &*self.cmd;
-            let mut st = lock.lock().unwrap();
+            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
             st.shutdown = true;
             st.dispatch_paused = false;
             cv.notify_all();
         }
+        // Drop the bounded event receiver before joining so a worker blocked on
+        // `SyncSender::send` observes channel disconnect immediately and exits.
+        drop(self.events_rx.take());
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
         }
@@ -396,6 +400,9 @@ struct DecoderEngine {
     decoder_cursor: Option<usize>,
     decoder_eof_flushed: bool,
     demux_eof: bool,
+    /// Packet held back after `RsmpegError::DecoderFullError` (`EAGAIN`) so it is retried
+    /// before reading a new packet from the demuxer.
+    pending_pkt: Option<AVPacket>,
 }
 
 fn rational_to_sar(r: ffi::AVRational) -> Option<(u32, u32)> {
@@ -486,7 +493,7 @@ impl DecoderEngine {
             time_base,
             start_indexer_paused,
             on_indexer_update,
-        ));
+        )?);
 
         let mut engine = Self {
             ictx,
@@ -507,6 +514,7 @@ impl DecoderEngine {
             decoder_cursor: None,
             decoder_eof_flushed: false,
             demux_eof: false,
+            pending_pkt: None,
         };
 
         // Decode Frame 0 immediately to establish the single authoritative normalization
@@ -524,6 +532,11 @@ impl DecoderEngine {
             engine.cache.insert(frame_arc);
             engine.logical_cursor = Some(0);
             engine.decoder_cursor = Some(0);
+        } else {
+            anyhow::bail!(
+                "video stream contains no decodable frames: {}",
+                path.display()
+            );
         }
 
         let stream_info = WorkerStreamInfo {
@@ -550,13 +563,13 @@ impl DecoderEngine {
         let (lock, cv) = cmd;
         loop {
             let (superseded, work) = {
-                let mut st = lock.lock().unwrap();
+                let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
                 loop {
                     if st.shutdown {
-                        break (std::mem::take(&mut st.superseded_epochs), NextWork::Shutdown);
+                        return;
                     }
                     if st.dispatch_paused {
-                        st = cv.wait(st).unwrap();
+                        st = cv.wait(st).unwrap_or_else(|e| e.into_inner());
                         continue;
                     }
                     if let Some(seek) = st.pending_seek.take() {
@@ -571,7 +584,7 @@ impl DecoderEngine {
                             NextWork::SupersededOnly,
                         );
                     }
-                    st = cv.wait(st).unwrap();
+                    st = cv.wait(st).unwrap_or_else(|e| e.into_inner());
                 }
             }; // Mutex strictly released BEFORE any bounded SyncSender::send!
 
@@ -591,7 +604,6 @@ impl DecoderEngine {
             }
 
             match work {
-                NextWork::Shutdown => return,
                 NextWork::SupersededOnly => continue,
                 NextWork::Seek(req) => {
                     let result = self.handle_seek(req.target, Some(req.epoch));
@@ -759,12 +771,12 @@ impl DecoderEngine {
             let clamped = self.fetch_or_decode_frame(last_idx).ok();
             return EpochResult::OutOfBounds {
                 clamped_frame: clamped,
-                requested_index: Some(total_known as i64 + frame_offset),
+                requested_index: Some((total_known as i64).saturating_add(frame_offset)),
                 total_frames: total_known,
             };
         }
 
-        let resolved = base_entry.frame_index as i64 + frame_offset;
+        let resolved = (base_entry.frame_index as i64).saturating_add(frame_offset);
         self.seek_frame_index(resolved, active_epoch)
     }
 
@@ -877,24 +889,27 @@ impl DecoderEngine {
 
     fn seek_and_decode_to_target(&mut self, target: FrameIndexEntry) -> Result<Arc<DecodedFrame>> {
         self.keyframe_seeks.fetch_add(1, Ordering::Relaxed);
-        // Attempt 1: seek by indexed keyframe timestamp (handles discarded pre-roll IDRs,
-        // MP4 edit lists, MKV cues, and Open-GOP previous keyframes).
-        if let Some(frame) =
-            self.try_seek_and_decode(target, SeekStrategy::Timestamp(target.seek_keyframe_ts))?
-        {
-            return Ok(frame);
+        if !target.has_synthetic_pts {
+            // Attempt 1: seek by indexed keyframe timestamp (handles discarded pre-roll IDRs,
+            // MP4 edit lists, MKV cues, and Open-GOP previous keyframes).
+            if let Some(frame) =
+                self.try_seek_and_decode(target, SeekStrategy::Timestamp(target.seek_keyframe_ts))?
+            {
+                return Ok(frame);
+            }
+
+            // Attempt 2: byte-offset seek to recorded keyframe pos (handles MPEG-TS where
+            // timestamp interpolation can slightly overshoot a keyframe).
+            if target.seek_keyframe_pos >= 0
+                && let Some(frame) =
+                    self.try_seek_and_decode(target, SeekStrategy::BytePos(target.seek_keyframe_pos))?
+            {
+                return Ok(frame);
+            }
         }
 
-        // Attempt 2: byte-offset seek to recorded keyframe pos (handles MPEG-TS where
-        // timestamp interpolation can slightly overshoot a keyframe).
-        if target.seek_keyframe_pos >= 0
-            && let Some(frame) =
-                self.try_seek_and_decode(target, SeekStrategy::BytePos(target.seek_keyframe_pos))?
-        {
-            return Ok(frame);
-        }
-
-        // Attempt 3: rewind to start of file and decode forward to target.
+        // Attempt 3 (and the only safe strategy for synthetic-NOPTS streams):
+        // rewind to start of file and decode forward to target.
         if let Some(frame) = self.try_seek_and_decode(target, SeekStrategy::StartOfFile)? {
             return Ok(frame);
         }
@@ -948,6 +963,7 @@ impl DecoderEngine {
         unsafe {
             ffi::avcodec_flush_buffers(self.dec_ctx.as_mut_ptr());
         }
+        self.pending_pkt = None;
         self.decoder_eof_flushed = false;
         self.demux_eof = false;
         self.decoder_cursor = None;
@@ -958,24 +974,31 @@ impl DecoderEngine {
         let mut first_seen = false;
 
         while let Some(av_frame) = self.pull_next_non_discard_avframe()? {
+            if self.shutdown_flag.load(Ordering::Acquire) {
+                return Err(anyhow::anyhow!("worker shutting down"));
+            }
             let pts = av_frame.best_effort_timestamp;
 
             if !first_seen {
                 first_seen = true;
                 // Detect seek overshoot (e.g., MPEG-TS timestamp seek landing past target)
-                if pts != ffi::AV_NOPTS_VALUE && pts > target.pts {
+                if !target.has_synthetic_pts && pts != ffi::AV_NOPTS_VALUE && pts > target.pts {
                     return Ok(None);
                 }
             }
 
             // Determine display frame_index for this decoded frame.
-            let matched_idx = if pts == target.pts {
+            let matched_idx = if !target.has_synthetic_pts && pts == target.pts {
                 Some(target.frame_index)
-            } else if pts != ffi::AV_NOPTS_VALUE {
+            } else if !target.has_synthetic_pts && pts != ffi::AV_NOPTS_VALUE {
                 self.find_index_by_pts(pts, expected_cursor, target.frame_index)
-            } else {
-                // Still image / NOPTS fallback
+            } else if matches!(strategy, SeekStrategy::StartOfFile) {
+                // Still image / NOPTS fallback: only valid when decoding from StartOfFile!
                 Some(expected_cursor.map(|c| c + 1).unwrap_or(0))
+            } else {
+                // Never guess 0-based indices after a mid-file Timestamp/BytePos seek,
+                // or we would poison FrameCache with wrong frame indices.
+                return Ok(None);
             };
 
             if let Some(idx) = matched_idx {
@@ -1047,6 +1070,9 @@ impl DecoderEngine {
     /// output frames carrying `AV_FRAME_FLAG_DISCARD` after `avcodec_receive_frame`.
     fn pull_next_non_discard_avframe(&mut self) -> Result<Option<AVFrame>> {
         loop {
+            if self.shutdown_flag.load(Ordering::Acquire) {
+                return Err(anyhow::anyhow!("worker shutting down"));
+            }
             match self.dec_ctx.receive_frame() {
                 Ok(frame) => {
                     if (frame.flags as u32 & ffi::AV_FRAME_FLAG_DISCARD) != 0 {
@@ -1066,6 +1092,21 @@ impl DecoderEngine {
                 }
             }
 
+            // Retry any packet held back after `DecoderFullError` (EAGAIN) before reading another.
+            if let Some(pkt) = self.pending_pkt.take() {
+                match self.dec_ctx.send_packet(Some(&pkt)) {
+                    Ok(()) => continue,
+                    Err(RsmpegError::DecoderFullError) => {
+                        return Err(anyhow::anyhow!(
+                            "avcodec_send_packet returned EAGAIN immediately after drain"
+                        ));
+                    }
+                    Err(e) => {
+                        return Err(anyhow::anyhow!("avcodec_send_packet error: {e}"));
+                    }
+                }
+            }
+
             if self.demux_eof {
                 if !self.decoder_eof_flushed {
                     self.decoder_eof_flushed = true;
@@ -1079,6 +1120,9 @@ impl DecoderEngine {
 
             // Read next video packet (NEVER drop AV_PKT_FLAG_DISCARD packets!)
             loop {
+                if self.shutdown_flag.load(Ordering::Acquire) {
+                    return Err(anyhow::anyhow!("worker shutting down"));
+                }
                 match self.ictx.read_packet() {
                     Ok(Some(mut pkt)) => {
                         if pkt.stream_index as usize != self.video_stream_index {
@@ -1093,7 +1137,8 @@ impl DecoderEngine {
                         match self.dec_ctx.send_packet(Some(&pkt)) {
                             Ok(()) => break,
                             Err(RsmpegError::DecoderFullError) => {
-                                // Drain a frame on the next outer iteration
+                                // Retain packet and drain a frame on the next outer iteration.
+                                self.pending_pkt = Some(pkt);
                                 break;
                             }
                             Err(e) => {
@@ -1207,4 +1252,63 @@ fn extract_frame_display_matrix(frame: &AVFrame) -> Option<[i32; 9]> {
         std::ptr::copy_nonoverlapping(sd.data as *const i32, matrix.as_mut_ptr(), 9);
     }
     Some(matrix)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn corpus(name: &str) -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("test_corpus")
+            .join(name)
+    }
+
+    #[test]
+    fn drop_completes_without_deadlock_when_bounded_event_channel_is_full() {
+        let path = corpus("fps_24.mp4");
+
+        // Case 1: Queue > WORKER_EVENT_CHANNEL_CAPACITY coalesced seeks while paused,
+        // resume dispatch so the worker blocks trying to fill the 64-slot channel without
+        // anyone draining `events_rx`, then drop the worker and verify it exits promptly.
+        {
+            let worker = DecoderWorker::spawn(&path).unwrap();
+            let _ = worker.wait_until_indexed().unwrap();
+            worker.set_dispatch_paused(true);
+            for ep in 1..=(WORKER_EVENT_CHANNEL_CAPACITY as u64 + 36) {
+                worker.submit_seek(SeekTarget::FrameIndex((ep % 10) as i64), ep);
+            }
+            worker.set_dispatch_paused(false);
+            thread::sleep(Duration::from_millis(50));
+
+            let (done_tx, done_rx) = mpsc::channel();
+            thread::spawn(move || {
+                drop(worker);
+                let _ = done_tx.send(());
+            });
+            done_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("DecoderWorker::drop deadlocked with full bounded event channel");
+        }
+
+        // Case 2: Queue > WORKER_EVENT_CHANNEL_CAPACITY coalesced seeks while paused and
+        // drop immediately so shutdown must short-circuit before draining `superseded_epochs`.
+        {
+            let worker = DecoderWorker::spawn(&path).unwrap();
+            worker.set_dispatch_paused(true);
+            for ep in 1..=(WORKER_EVENT_CHANNEL_CAPACITY as u64 + 36) {
+                worker.submit_seek(SeekTarget::FrameIndex((ep % 10) as i64), ep);
+            }
+
+            let (done_tx, done_rx) = mpsc::channel();
+            thread::spawn(move || {
+                drop(worker);
+                let _ = done_tx.send(());
+            });
+            done_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("DecoderWorker::drop deadlocked draining superseded_epochs on shutdown");
+        }
+    }
 }

@@ -17,7 +17,7 @@ use eframe::egui;
 use eframe::egui_wgpu;
 use eframe::wgpu;
 
-use crate::decoder::sync::{SyncCoordinator, SyncMode};
+use crate::decoder::sync::{SyncCoordinator, SyncMode, next_sync_epoch};
 use crate::decoder::types::{DecodedFrame, FramePlanes};
 use crate::decoder::worker::{DecoderWorker, EpochResult, SeekTarget, WorkerEvent};
 use crate::renderer::color::{
@@ -25,8 +25,8 @@ use crate::renderer::color::{
     diff_color_space_mismatch_warning, resolve_color_params_for_frame,
 };
 use crate::renderer::pipeline::{
-    CompareMode, ComposeParams, ComposeShaderMode, DiffVisualMode, SamplingMode, StreamColorConfig,
-    StreamId, StreamPaintInput, VideoPaintCallback,
+    CompareMode, ComposeParams, ComposeShaderMode, DiffVisualMode, RendererResources,
+    SamplingMode, StreamColorConfig, StreamId, StreamPaintInput, VideoPaintCallback,
 };
 use crate::renderer::probe::{DualPixelProbeResult, PixelProbeResult, probe_dual_at_screen_pt};
 use crate::renderer::transform::{
@@ -257,14 +257,8 @@ impl StreamSlot {
 
 enum DecoderSession {
     Empty,
-    SingleA {
-        worker: DecoderWorker,
-        next_epoch: u64,
-    },
-    SingleB {
-        worker: DecoderWorker,
-        next_epoch: u64,
-    },
+    SingleA { worker: DecoderWorker },
+    SingleB { worker: DecoderWorker },
     Dual(Box<SyncCoordinator>),
 }
 
@@ -301,6 +295,119 @@ struct PendingDualEpoch {
     needs_pts_follow: bool,
 }
 
+/// Coordinates monotonic sync epochs, validity barriers across swap/reload/slot replacement,
+/// latest-epoch gating for deferred PTS-follow seeks, and pruning of stale pending pairs.
+#[derive(Default)]
+struct EpochTracker {
+    pending_dual: BTreeMap<u64, PendingDualEpoch>,
+    min_valid_epoch: u64,
+    latest_issued_epoch: u64,
+    last_committed_epoch: u64,
+}
+
+impl EpochTracker {
+    fn invalidate_in_flight(&mut self) {
+        let barrier = next_sync_epoch();
+        self.pending_dual.clear();
+        self.min_valid_epoch = barrier;
+        self.latest_issued_epoch = barrier;
+        self.last_committed_epoch = barrier;
+    }
+
+    fn record_single_epoch(&mut self, epoch: u64) {
+        self.latest_issued_epoch = epoch;
+    }
+
+    fn record_dual_epoch(&mut self, epoch: u64, needs_pts_follow: bool) {
+        self.latest_issued_epoch = epoch;
+        self.pending_dual.insert(
+            epoch,
+            PendingDualEpoch {
+                a: None,
+                b: None,
+                needs_pts_follow,
+            },
+        );
+    }
+
+    fn accept_single_epoch(&self, epoch: u64) -> bool {
+        epoch >= self.min_valid_epoch
+    }
+
+    /// Ingests an incoming Stream A dual-stream reply.
+    /// Returns `true` iff the caller must dispatch `follow_b_with_pts` for `epoch`
+    /// (strictly gated on `epoch == latest_issued_epoch`).
+    fn ingest_dual_a(&mut self, epoch: u64, result: EpochResult) -> bool {
+        if epoch < self.min_valid_epoch || epoch <= self.last_committed_epoch {
+            return false;
+        }
+        let Some(entry) = self.pending_dual.get_mut(&epoch) else {
+            return false;
+        };
+        let mut should_follow_b = false;
+        if entry.needs_pts_follow {
+            entry.needs_pts_follow = false;
+            if epoch != self.latest_issued_epoch {
+                entry.b = Some(EpochResult::Superseded);
+            } else {
+                match &result {
+                    EpochResult::Frame(_) | EpochResult::OutOfBounds { .. } => {
+                        should_follow_b = true;
+                    }
+                    EpochResult::Superseded => {
+                        entry.b = Some(EpochResult::Superseded);
+                    }
+                    EpochResult::Error(msg) => {
+                        entry.b = Some(EpochResult::Error(msg.clone()));
+                    }
+                }
+            }
+        }
+        entry.a = Some(result);
+        should_follow_b
+    }
+
+    fn ingest_dual_b(&mut self, epoch: u64, result: EpochResult) {
+        if epoch < self.min_valid_epoch || epoch <= self.last_committed_epoch {
+            return;
+        }
+        let Some(entry) = self.pending_dual.get_mut(&epoch) else {
+            return;
+        };
+        entry.b = Some(result);
+    }
+
+    fn take_ready_dual_pairs(&mut self) -> Vec<(u64, EpochResult, EpochResult)> {
+        let ready_epochs: Vec<u64> = self
+            .pending_dual
+            .iter()
+            .filter_map(|(&ep, pair)| {
+                if pair.a.is_some() && pair.b.is_some() {
+                    Some(ep)
+                } else {
+                    None
+                }
+            })
+            .collect();
+
+        let mut out = Vec::with_capacity(ready_epochs.len());
+        for ep in ready_epochs {
+            if let Some(pair) = self.pending_dual.remove(&ep)
+                && let (Some(ra), Some(rb)) = (pair.a, pair.b)
+            {
+                out.push((ep, ra, rb));
+            }
+        }
+        out
+    }
+
+    fn commit_dual_epoch(&mut self, epoch: u64) {
+        self.last_committed_epoch = epoch;
+        self.pending_dual
+            .retain(|&ep, _| ep > self.last_committed_epoch);
+    }
+}
+
 /// Complete Milestone 3 single- and dual-video GPU comparison application.
 pub struct MediaDiffApp {
     session: DecoderSession,
@@ -311,8 +418,7 @@ pub struct MediaDiffApp {
     sync_mode: SyncMode,
     frame_offset: i64,
     master_frame: i64,
-    pending_dual_epochs: BTreeMap<u64, PendingDualEpoch>,
-    last_committed_epoch: u64,
+    epochs: EpochTracker,
 
     start_instant: Instant,
     pacer: PlaybackPacer,
@@ -365,8 +471,7 @@ impl MediaDiffApp {
             sync_mode: SyncMode::FrameIndex,
             frame_offset: 0,
             master_frame: 0,
-            pending_dual_epochs: BTreeMap::new(),
-            last_committed_epoch: 0,
+            epochs: EpochTracker::default(),
             start_instant: Instant::now(),
             pacer: PlaybackPacer::new(),
             compare_mode: CompareMode::SplitWipe,
@@ -432,9 +537,18 @@ impl MediaDiffApp {
     }
 
     fn reset_epoch_tracking(&mut self) {
-        self.pending_dual_epochs.clear();
-        self.last_committed_epoch = 0;
+        self.epochs.invalidate_in_flight();
         self.pacer.pause();
+    }
+
+    fn clear_gpu_streams(frame: &eframe::Frame) {
+        if let Some(rs) = frame.wgpu_render_state() {
+            let mut renderer = rs.renderer.write();
+            if let Some(resources) = renderer.callback_resources.get_mut::<RendererResources>() {
+                resources.clear_stream(&rs.device, StreamId::A);
+                resources.clear_stream(&rs.device, StreamId::B);
+            }
+        }
     }
 
     /// Opens/reopens all configured file slots from disk while preserving sync/view state.
@@ -475,14 +589,8 @@ impl MediaDiffApp {
                 coord.set_master_frame(Some(target_master));
                 DecoderSession::Dual(Box::new(coord))
             }
-            (Some(wa), None) => DecoderSession::SingleA {
-                worker: wa,
-                next_epoch: 1,
-            },
-            (None, Some(wb)) => DecoderSession::SingleB {
-                worker: wb,
-                next_epoch: 1,
-            },
+            (Some(wa), None) => DecoderSession::SingleA { worker: wa },
+            (None, Some(wb)) => DecoderSession::SingleB { worker: wb },
             (None, None) => DecoderSession::Empty,
         };
 
@@ -560,14 +668,8 @@ impl MediaDiffApp {
                 coord.set_master_frame(Some(target_master));
                 DecoderSession::Dual(Box::new(coord))
             }
-            (Some(a), None) => DecoderSession::SingleA {
-                worker: a,
-                next_epoch: 1,
-            },
-            (None, Some(b)) => DecoderSession::SingleB {
-                worker: b,
-                next_epoch: 1,
-            },
+            (Some(a), None) => DecoderSession::SingleA { worker: a },
+            (None, Some(b)) => DecoderSession::SingleB { worker: b },
             (None, None) => DecoderSession::Empty,
         };
 
@@ -598,8 +700,7 @@ impl MediaDiffApp {
         if self.slot_a.path.is_none() && self.slot_b.path.is_none() {
             return;
         }
-        self.pacer.pause();
-        self.pending_dual_epochs.clear();
+        self.reset_epoch_tracking();
 
         let current_b_logical = if self.slot_b.out_of_bounds {
             self.slot_b.oob_requested_index
@@ -618,12 +719,8 @@ impl MediaDiffApp {
         let old_session = std::mem::replace(&mut self.session, DecoderSession::Empty);
         self.session = match old_session {
             DecoderSession::Empty => DecoderSession::Empty,
-            DecoderSession::SingleA { worker, next_epoch } => {
-                DecoderSession::SingleB { worker, next_epoch }
-            }
-            DecoderSession::SingleB { worker, next_epoch } => {
-                DecoderSession::SingleA { worker, next_epoch }
-            }
+            DecoderSession::SingleA { worker } => DecoderSession::SingleB { worker },
+            DecoderSession::SingleB { worker } => DecoderSession::SingleA { worker },
             DecoderSession::Dual(mut coord) => {
                 let new_master = coord.swap_streams(current_b_logical);
                 self.master_frame = new_master;
@@ -642,10 +739,9 @@ impl MediaDiffApp {
         self.master_frame = target;
         match &mut self.session {
             DecoderSession::Empty => {}
-            DecoderSession::SingleA { worker, next_epoch }
-            | DecoderSession::SingleB { worker, next_epoch } => {
-                let ep = *next_epoch;
-                *next_epoch += 1;
+            DecoderSession::SingleA { worker } | DecoderSession::SingleB { worker } => {
+                let ep = next_sync_epoch();
+                self.epochs.record_single_epoch(ep);
                 let clamped = target.max(0);
                 self.master_frame = clamped;
                 worker.submit_seek(SeekTarget::FrameIndex(clamped), ep);
@@ -654,14 +750,7 @@ impl MediaDiffApp {
                 coord.set_sync_mode(self.sync_mode);
                 coord.set_frame_offset(self.frame_offset);
                 let (ep, needs_pts_follow) = coord.seek_frame_nonblocking(target);
-                self.pending_dual_epochs.insert(
-                    ep,
-                    PendingDualEpoch {
-                        a: None,
-                        b: None,
-                        needs_pts_follow,
-                    },
-                );
+                self.epochs.record_dual_epoch(ep, needs_pts_follow);
             }
         }
     }
@@ -696,10 +785,9 @@ impl MediaDiffApp {
 
         match &mut self.session {
             DecoderSession::Empty => None,
-            DecoderSession::SingleA { worker, next_epoch }
-            | DecoderSession::SingleB { worker, next_epoch } => {
-                let ep = *next_epoch;
-                *next_epoch += 1;
+            DecoderSession::SingleA { worker } | DecoderSession::SingleB { worker } => {
+                let ep = next_sync_epoch();
+                self.epochs.record_single_epoch(ep);
                 worker.submit_advance(ep);
                 Some(ep)
             }
@@ -711,14 +799,7 @@ impl MediaDiffApp {
                 if let Some(m) = coord.master_frame() {
                     self.master_frame = m;
                 }
-                self.pending_dual_epochs.insert(
-                    ep,
-                    PendingDualEpoch {
-                        a: None,
-                        b: None,
-                        needs_pts_follow,
-                    },
-                );
+                self.epochs.record_dual_epoch(ep, needs_pts_follow);
                 Some(ep)
             }
         }
@@ -771,21 +852,39 @@ impl MediaDiffApp {
         }
     }
 
+    fn pacing_uses_b(&self) -> bool {
+        self.session.is_dual()
+            && self.sync_mode == SyncMode::FrameIndex
+            && self.slot_a.out_of_bounds
+            && !self.slot_b.out_of_bounds
+    }
+
     fn master_frame_ref(&self) -> Option<&Arc<DecodedFrame>> {
         match &self.session {
-            DecoderSession::SingleA { .. } | DecoderSession::Dual(_) => {
-                self.slot_a.current_frame.as_ref()
-            }
+            DecoderSession::SingleA { .. } => self.slot_a.current_frame.as_ref(),
             DecoderSession::SingleB { .. } => self.slot_b.current_frame.as_ref(),
+            DecoderSession::Dual(_) => {
+                if self.pacing_uses_b() {
+                    self.slot_b.current_frame.as_ref()
+                } else {
+                    self.slot_a.current_frame.as_ref()
+                }
+            }
             DecoderSession::Empty => None,
         }
     }
 
     fn master_worker(&self) -> Option<&DecoderWorker> {
         match &self.session {
-            DecoderSession::SingleA { worker, .. } => Some(worker),
-            DecoderSession::SingleB { worker, .. } => Some(worker),
-            DecoderSession::Dual(coord) => Some(coord.stream_a()),
+            DecoderSession::SingleA { worker } => Some(worker),
+            DecoderSession::SingleB { worker } => Some(worker),
+            DecoderSession::Dual(coord) => {
+                if self.pacing_uses_b() {
+                    Some(coord.stream_b())
+                } else {
+                    Some(coord.stream_a())
+                }
+            }
             DecoderSession::Empty => None,
         }
     }
@@ -825,15 +924,18 @@ impl MediaDiffApp {
         self.pacer.start(self.now_ns(), cur_pts);
     }
 
-    fn estimated_frame_duration_ns(&self) -> i64 {
-        if let Some(f) = self.master_frame_ref() {
+    fn estimated_frame_duration_for(
+        frame: Option<&Arc<DecodedFrame>>,
+        worker: Option<&DecoderWorker>,
+    ) -> i64 {
+        if let Some(f) = frame {
             if let Some(d) = f.duration_ns
                 && d > 0
             {
                 return d;
             }
-            if let Some(worker) = self.master_worker()
-                && let Some(next_entry) = worker.try_frame_entry(f.frame_index + 1)
+            if let Some(w) = worker
+                && let Some(next_entry) = w.try_frame_entry(f.frame_index + 1)
             {
                 let delta = next_entry.pts_ns - f.pts_ns;
                 if delta > 0 {
@@ -841,14 +943,18 @@ impl MediaDiffApp {
                 }
             }
         }
-        if let Some(worker) = self.master_worker()
-            && let Some((num, den)) = worker.stream_info().avg_frame_rate
+        if let Some(w) = worker
+            && let Some((num, den)) = w.stream_info().avg_frame_rate
             && num > 0
             && den > 0
         {
             return ((i128::from(den) * 1_000_000_000) / i128::from(num)) as i64;
         }
         DEFAULT_FRAME_DURATION_NS
+    }
+
+    fn estimated_frame_duration_ns(&self) -> i64 {
+        Self::estimated_frame_duration_for(self.master_frame_ref(), self.master_worker())
     }
 
     fn next_frame_due_pts_ns(&self) -> i64 {
@@ -866,15 +972,19 @@ impl MediaDiffApp {
     fn drain_worker_events(&mut self) {
         let now_ns = self.now_ns();
         let fallback_dur = self.estimated_frame_duration_ns();
+        let sync_mode = self.sync_mode;
 
         match &mut self.session {
             DecoderSession::Empty => {}
-            DecoderSession::SingleA { worker, .. } => {
+            DecoderSession::SingleA { worker } => {
                 let mut events = Vec::new();
                 while let Some(ev) = worker.try_recv_event() {
                     events.push(ev);
                 }
                 for WorkerEvent::EpochCompleted { epoch, result } in events {
+                    if !self.epochs.accept_single_epoch(epoch) {
+                        continue;
+                    }
                     Self::apply_single_event(
                         &mut self.slot_a,
                         &mut self.master_frame,
@@ -886,12 +996,15 @@ impl MediaDiffApp {
                     );
                 }
             }
-            DecoderSession::SingleB { worker, .. } => {
+            DecoderSession::SingleB { worker } => {
                 let mut events = Vec::new();
                 while let Some(ev) = worker.try_recv_event() {
                     events.push(ev);
                 }
                 for WorkerEvent::EpochCompleted { epoch, result } in events {
+                    if !self.epochs.accept_single_epoch(epoch) {
+                        continue;
+                    }
                     Self::apply_single_event(
                         &mut self.slot_b,
                         &mut self.master_frame,
@@ -914,67 +1027,41 @@ impl MediaDiffApp {
                 }
 
                 for WorkerEvent::EpochCompleted { epoch, result } in events_a {
-                    let entry = self.pending_dual_epochs.entry(epoch).or_default();
-                    if entry.needs_pts_follow {
-                        entry.needs_pts_follow = false;
-                        match &result {
-                            EpochResult::Frame(f) => {
-                                coord.follow_b_with_pts(epoch, f.pts_ns);
-                            }
-                            EpochResult::OutOfBounds {
-                                clamped_frame,
-                                requested_index,
-                                ..
-                            } => {
-                                let pts_ns = if requested_index.is_some_and(|r| r < 0) {
-                                    -1
-                                } else {
-                                    coord
-                                        .stream_a()
-                                        .end_pts_ns_if_complete()
-                                        .or_else(|| clamped_frame.as_ref().map(|f| f.pts_ns))
-                                        .unwrap_or(i64::MAX / 2)
-                                };
-                                coord.follow_b_with_pts(epoch, pts_ns);
-                            }
-                            EpochResult::Superseded => {
-                                entry.b = Some(EpochResult::Superseded);
-                            }
-                            EpochResult::Error(msg) => {
-                                entry.b = Some(EpochResult::Error(msg.clone()));
-                            }
+                    let follow_pts = match &result {
+                        EpochResult::Frame(f) => Some(f.pts_ns),
+                        EpochResult::OutOfBounds {
+                            clamped_frame,
+                            requested_index,
+                            ..
+                        } => {
+                            let pts_ns = if requested_index.is_some_and(|r| r < 0) {
+                                -1
+                            } else {
+                                coord
+                                    .stream_a()
+                                    .end_pts_ns_if_complete()
+                                    .or_else(|| clamped_frame.as_ref().map(|f| f.pts_ns))
+                                    .unwrap_or(i64::MAX / 2)
+                            };
+                            Some(pts_ns)
                         }
+                        _ => None,
+                    };
+                    if self.epochs.ingest_dual_a(epoch, result)
+                        && let Some(pts_ns) = follow_pts
+                    {
+                        coord.follow_b_with_pts(epoch, pts_ns);
                     }
-                    entry.a = Some(result);
                 }
 
                 for WorkerEvent::EpochCompleted { epoch, result } in events_b {
-                    let entry = self.pending_dual_epochs.entry(epoch).or_default();
-                    entry.b = Some(result);
+                    self.epochs.ingest_dual_b(epoch, result);
                 }
 
-                let ready_epochs: Vec<u64> = self
-                    .pending_dual_epochs
-                    .iter()
-                    .filter_map(|(&ep, pair)| {
-                        if pair.a.is_some() && pair.b.is_some() {
-                            Some(ep)
-                        } else {
-                            None
-                        }
-                    })
-                    .collect();
-
-                for ep in ready_epochs {
-                    let Some(pair) = self.pending_dual_epochs.remove(&ep) else {
-                        continue;
-                    };
-                    if ep < self.last_committed_epoch {
+                for (ep, ra, rb) in self.epochs.take_ready_dual_pairs() {
+                    if ep <= self.epochs.last_committed_epoch {
                         continue;
                     }
-                    let (Some(ra), Some(rb)) = (pair.a, pair.b) else {
-                        continue;
-                    };
 
                     if matches!(ra, EpochResult::Superseded)
                         || matches!(rb, EpochResult::Superseded)
@@ -985,11 +1072,17 @@ impl MediaDiffApp {
                         continue;
                     }
 
-                    self.last_committed_epoch = ep;
+                    let was_pacing_b = sync_mode == SyncMode::FrameIndex
+                        && self.slot_a.out_of_bounds
+                        && !self.slot_b.out_of_bounds;
+
+                    self.epochs.commit_dual_epoch(ep);
                     let a_past_eof = apply_slot_result(&mut self.slot_a, &ra);
                     let b_past_eof = apply_slot_result(&mut self.slot_b, &rb);
 
-                    if let EpochResult::Frame(ref fa) = ra {
+                    if ep == self.epochs.latest_issued_epoch
+                        && let EpochResult::Frame(ref fa) = ra
+                    {
                         self.master_frame = fa.frame_index as i64;
                         coord.set_master_frame(Some(self.master_frame));
                     }
@@ -999,17 +1092,32 @@ impl MediaDiffApp {
                         continue;
                     }
 
-                    if a_past_eof && b_past_eof {
+                    if (a_past_eof && b_past_eof)
+                        || (a_past_eof && sync_mode == SyncMode::Pts)
+                    {
                         self.pacer.on_eof();
                     } else if let EpochResult::Frame(ref fa) = ra {
-                        let dur = fa.duration_ns.unwrap_or(fallback_dur);
-                        self.pacer
-                            .on_frame_delivered(now_ns, ep, fa.pts_ns, dur);
+                        if was_pacing_b && self.pacer.is_playing() {
+                            self.pacer.start(now_ns, fa.pts_ns);
+                        } else {
+                            let dur = fa.duration_ns.unwrap_or_else(|| {
+                                Self::estimated_frame_duration_for(Some(fa), Some(coord.stream_a()))
+                            });
+                            self.pacer
+                                .on_frame_delivered(now_ns, ep, fa.pts_ns, dur);
+                        }
                     } else if let EpochResult::Frame(ref fb) = rb {
-                        // Stream A hit EOF earlier than Stream B; pace B's remaining frames cleanly.
-                        let dur = fb.duration_ns.unwrap_or(fallback_dur);
-                        self.pacer
-                            .on_frame_delivered(now_ns, ep, fb.pts_ns, dur);
+                        // Stream A hit EOF/OOB earlier than Stream B in FrameIndex mode;
+                        // re-anchor on handoff so B's remaining frames pace smoothly.
+                        if !was_pacing_b && self.pacer.is_playing() {
+                            self.pacer.start(now_ns, fb.pts_ns);
+                        } else {
+                            let dur = fb.duration_ns.unwrap_or_else(|| {
+                                Self::estimated_frame_duration_for(Some(fb), Some(coord.stream_b()))
+                            });
+                            self.pacer
+                                .on_frame_delivered(now_ns, ep, fb.pts_ns, dur);
+                        }
                     } else {
                         self.pacer.on_eof();
                     }
@@ -1046,6 +1154,9 @@ impl MediaDiffApp {
                 if let Some(f) = clamped_frame {
                     *master_frame = f.frame_index as i64;
                     slot.current_frame = Some(f);
+                } else if total_frames == 0 && slot.current_frame.is_none() {
+                    slot.worker_error =
+                        Some("Video stream contains no decodable frames".to_string());
                 }
                 slot.out_of_bounds = false;
                 slot.oob_requested_index = requested_index;
@@ -1761,6 +1872,7 @@ impl MediaDiffApp {
 
                 // Clean empty drop-zone & file picker when 0 files are loaded
                 if self.slot_a.path.is_none() && self.slot_b.path.is_none() {
+                    Self::clear_gpu_streams(frame);
                     self.last_probe = DualPixelProbeResult {
                         a: None,
                         b: None,
@@ -1776,17 +1888,38 @@ impl MediaDiffApp {
                 let frame_a = self.slot_a.current_frame.clone();
                 let frame_b = self.slot_b.current_frame.clone();
                 if frame_a.is_none() && frame_b.is_none() {
+                    Self::clear_gpu_streams(frame);
                     self.last_probe = DualPixelProbeResult {
                         a: None,
                         b: None,
                         delta: None,
                     };
+                    let (status_text, status_color) =
+                        match (&self.slot_a.worker_error, &self.slot_b.worker_error) {
+                            (Some(ea), Some(eb)) => (
+                                format!("Failed to decode media:\nA: {ea}\nB: {eb}"),
+                                egui::Color32::from_rgb(240, 120, 110),
+                            ),
+                            (Some(e), None) if self.slot_b.path.is_none() => (
+                                format!("Failed to decode Stream A:\n{e}"),
+                                egui::Color32::from_rgb(240, 120, 110),
+                            ),
+                            (None, Some(e)) if self.slot_a.path.is_none() => (
+                                format!("Failed to decode Stream B:\n{e}"),
+                                egui::Color32::from_rgb(240, 120, 110),
+                            ),
+                            _ if self.session.is_empty() => (
+                                "Failed to open media file(s).".to_string(),
+                                egui::Color32::from_rgb(240, 120, 110),
+                            ),
+                            _ => ("Loading video frame...".to_string(), egui::Color32::LIGHT_GRAY),
+                        };
                     ui.painter().text(
                         rect.center(),
                         egui::Align2::CENTER_CENTER,
-                        "Loading video frame...",
+                        status_text,
                         egui::FontId::proportional(16.0),
-                        egui::Color32::LIGHT_GRAY,
+                        status_color,
                     );
                     draw_drag_hover_overlay(ui, rect, hovered_files_count);
                     return;
@@ -2292,11 +2425,15 @@ fn apply_slot_result(slot: &mut StreamSlot, result: &EpochResult) -> bool {
         } => {
             if let Some(f) = clamped_frame {
                 slot.current_frame = Some(Arc::clone(f));
+                slot.worker_error = None;
+            } else if *total_frames == 0 && slot.current_frame.is_none() {
+                slot.worker_error = Some("Video stream contains no decodable frames".to_string());
+            } else {
+                slot.worker_error = None;
             }
             slot.out_of_bounds = true;
             slot.oob_requested_index = *requested_index;
             slot.oob_total_frames = *total_frames;
-            slot.worker_error = None;
             requested_index.is_none_or(|idx| idx >= 0)
         }
         EpochResult::Superseded => false,
@@ -2395,7 +2532,11 @@ fn show_stream_inspector_section(
     }
 
     let (Some(f), Some(res)) = (frame, resolved) else {
-        ui.small("Decoding initial frame...");
+        if let Some(err) = &slot.worker_error {
+            ui.colored_label(egui::Color32::from_rgb(240, 120, 110), err);
+        } else {
+            ui.small("Decoding initial frame...");
+        }
         return;
     };
 
@@ -2440,13 +2581,7 @@ fn show_stream_inspector_section(
         ));
     }
 
-    let is_swscale_fallback = matches!(
-        &f.planes,
-        FramePlanes::Rgba8Fallback {
-            swscale_used: true,
-            ..
-        }
-    );
+    let is_rgba_planes = matches!(&f.planes, FramePlanes::Rgba8Fallback { .. });
     match &f.planes {
         FramePlanes::PlanarYuv { format, .. } => {
             ui.monospace(format!("Format: {format:?} ({}-bit)", format.bit_depth()));
@@ -2482,7 +2617,7 @@ fn show_stream_inspector_section(
     ui.monospace(format!("Trc   : {}", res.transfer_name));
 
     let mut changed = false;
-    ui.add_enabled_ui(!is_swscale_fallback, |ui| {
+    ui.add_enabled_ui(!is_rgba_planes, |ui| {
         ui.horizontal(|ui| {
             let mat_selected = match slot.color_config.override_cfg.matrix {
                 None => "Auto",
@@ -2841,5 +2976,111 @@ mod tests {
         pacer.on_eof();
         assert!(!pacer.is_playing());
         assert_eq!(pacer.poll_action(999_000_000, 10 * dur), PacerAction::Idle);
+    }
+
+    fn dummy_frame(frame_index: usize, pts_ns: i64) -> Arc<DecodedFrame> {
+        use crate::decoder::types::{ColorSource, FrameColorInfo, PictureType};
+        use rsmpeg::ffi;
+        Arc::new(DecodedFrame {
+            frame_index,
+            raw_pts: pts_ns,
+            pts_ns,
+            duration_ns: Some(40_000_000),
+            width: 4,
+            height: 4,
+            sample_aspect_ratio: (1, 1),
+            planes: FramePlanes::Rgba8Fallback {
+                rgba: vec![0u8; 4 * 4 * 4],
+                source_pix_fmt: "rgba".to_string(),
+                swscale_used: false,
+            },
+            pict_type: PictureType::I,
+            packet_size: Some(64),
+            color_info: FrameColorInfo {
+                color_space: ffi::AVCOL_SPC_BT709,
+                color_space_source: ColorSource::Tagged,
+                color_range: ffi::AVCOL_RANGE_JPEG,
+                color_range_source: ColorSource::Tagged,
+                color_primaries: ffi::AVCOL_PRI_BT709,
+                color_transfer: ffi::AVCOL_TRC_BT709,
+                chroma_location: ffi::AVCHROMA_LOC_LEFT,
+            },
+            display_matrix: None,
+            generation_id: crate::decoder::types::next_frame_generation_id(),
+        })
+    }
+
+    #[test]
+    fn epoch_tracker_filters_stale_barriers_gates_pts_follow_and_prunes_orphans() {
+        let mut tracker = EpochTracker::default();
+        tracker.invalidate_in_flight();
+        let barrier1 = tracker.min_valid_epoch;
+
+        // Epochs allocated before barrier are rejected
+        assert!(!tracker.accept_single_epoch(barrier1.saturating_sub(1)));
+
+        // 1. Stale PTS-follow gating: issue ep1 (deferred PTS) then ep2 (deferred PTS).
+        // When ep1's Stream A reply arrives AFTER ep2 was issued, it must NOT trigger
+        // `follow_b_with_pts` (which would overwrite Stream B's newer seek).
+        let ep1 = next_sync_epoch();
+        let ep2 = next_sync_epoch();
+        assert!(ep1 > barrier1 && ep2 > ep1);
+        tracker.record_dual_epoch(ep1, true);
+        tracker.record_dual_epoch(ep2, true);
+
+        let should_follow_1 =
+            tracker.ingest_dual_a(ep1, EpochResult::Frame(dummy_frame(1, 40_000_000)));
+        assert!(
+            !should_follow_1,
+            "stale epoch {ep1} must not trigger follow_b_with_pts once {ep2} was issued"
+        );
+        // Latest epoch ep2 DOES trigger follow_b_with_pts.
+        let should_follow_2 =
+            tracker.ingest_dual_a(ep2, EpochResult::Frame(dummy_frame(2, 80_000_000)));
+        assert!(should_follow_2, "latest epoch {ep2} must trigger follow_b_with_pts");
+
+        // ep1 should now be ready with (Frame, Superseded) so it is discarded cleanly.
+        let ready = tracker.take_ready_dual_pairs();
+        assert_eq!(ready.len(), 1);
+        assert_eq!(ready[0].0, ep1);
+        assert!(matches!(ready[0].2, EpochResult::Superseded));
+
+        // 2. Orphaned pending_dual pruning: ep3 only gets Stream A; ep4 gets both A and B.
+        let ep3 = next_sync_epoch();
+        let ep4 = next_sync_epoch();
+        tracker.record_dual_epoch(ep3, false);
+        tracker.record_dual_epoch(ep4, false);
+
+        tracker.ingest_dual_a(ep3, EpochResult::Frame(dummy_frame(3, 120_000_000)));
+        tracker.ingest_dual_a(ep4, EpochResult::Frame(dummy_frame(4, 160_000_000)));
+        tracker.ingest_dual_b(ep4, EpochResult::Frame(dummy_frame(4, 160_000_000)));
+
+        let ready = tracker.take_ready_dual_pairs();
+        assert_eq!(ready.len(), 1);
+        assert_eq!(ready[0].0, ep4);
+
+        // Committing ep4 must prune older incomplete ep2 and ep3 so no frames leak.
+        tracker.commit_dual_epoch(ep4);
+        assert!(
+            tracker.pending_dual.is_empty(),
+            "older incomplete epochs must be pruned on commit"
+        );
+
+        // Late arrival for pruned ep3 must be ignored and NOT re-inserted into pending_dual.
+        tracker.ingest_dual_b(ep3, EpochResult::Frame(dummy_frame(3, 120_000_000)));
+        assert!(tracker.pending_dual.is_empty());
+
+        // 3. Swap / reload / slot-replacement barrier advances monotonically and drops older replies.
+        let ep5 = next_sync_epoch();
+        tracker.record_dual_epoch(ep5, false);
+        tracker.invalidate_in_flight();
+        assert!(tracker.min_valid_epoch > ep5);
+        assert!(tracker.pending_dual.is_empty());
+        assert!(!tracker.accept_single_epoch(ep5));
+        assert!(!tracker.ingest_dual_a(ep5, EpochResult::Frame(dummy_frame(5, 200_000_000))));
+
+        let ep6 = next_sync_epoch();
+        assert!(ep6 > tracker.min_valid_epoch);
+        assert!(tracker.accept_single_epoch(ep6));
     }
 }

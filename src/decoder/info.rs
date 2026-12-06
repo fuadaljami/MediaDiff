@@ -15,7 +15,9 @@ use rsmpeg::error::RsmpegError;
 use rsmpeg::ffi;
 use serde::{Deserialize, Serialize};
 
-use crate::decoder::{format_streams, path_to_cstring, pts_to_ns, select_primary_video_stream};
+use crate::decoder::{
+    format_streams, format_streams_mut, path_to_cstring, pts_to_ns, select_primary_video_stream,
+};
 
 /// Exact rational number (`num / den`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -128,12 +130,22 @@ impl BitRate {
     }
 }
 
+/// Rounds a bitrate in bits-per-second to kilobits-per-second using `i128` to avoid overflow.
+pub(crate) fn bps_to_kbps_rounded(bps: i64) -> i64 {
+    let v = i128::from(bps);
+    if v >= 0 {
+        ((v + 500) / 1000) as i64
+    } else {
+        ((v - 500) / 1000) as i64
+    }
+}
+
 impl std::fmt::Display for BitRate {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Exact { bps } => write!(f, "{} kbps", (*bps + 500) / 1000),
+            Self::Exact { bps } => write!(f, "{} kbps", bps_to_kbps_rounded(*bps)),
             Self::FromTag { bps, tag } => {
-                write!(f, "{} kbps (tag: {tag})", (*bps + 500) / 1000)
+                write!(f, "{} kbps (tag: {tag})", bps_to_kbps_rounded(*bps))
             }
             Self::Unknown => f.write_str("Unknown"),
         }
@@ -558,8 +570,8 @@ fn extract_video_stream(
         if dur_ns > 0 && fps.num > 0 && fps.den > 0 {
             let num = i128::from(dur_ns) * i128::from(fps.num);
             let den = i128::from(fps.den) * crate::decoder::NS_PER_SEC;
-            let est = ((num + den / 2) / den).max(1) as u64;
-            FrameCount::Estimated(est)
+            let est = ((num.saturating_add(den / 2)) / den).clamp(0, u64::MAX as i128) as u64;
+            FrameCount::Estimated(est.max(1))
         } else {
             FrameCount::Unknown
         }
@@ -787,7 +799,8 @@ fn extract_codecpar_side_data(
             && !sd.data.is_null()
             && sd.size >= 9 * std::mem::size_of::<i32>()
         {
-            display_matrix = Some(parse_display_matrix(sd.data as *const i32));
+            let bytes = slice::from_raw_parts(sd.data, sd.size);
+            display_matrix = parse_display_matrix(bytes);
         }
     }
 
@@ -833,10 +846,13 @@ fn parse_mastering_display(md: &ffi::AVMasteringDisplayMetadata) -> MasteringDis
     }
 }
 
-pub(crate) fn parse_display_matrix(ptr: *const i32) -> DisplayMatrixInfo {
+pub(crate) fn parse_display_matrix(bytes: &[u8]) -> Option<DisplayMatrixInfo> {
+    if bytes.len() < 9 * std::mem::size_of::<i32>() {
+        return None;
+    }
     let mut matrix = [0_i32; 9];
-    unsafe {
-        std::ptr::copy_nonoverlapping(ptr, matrix.as_mut_ptr(), 9);
+    for (dst, &chunk) in matrix.iter_mut().zip(bytes.as_chunks::<4>().0) {
+        *dst = i32::from_ne_bytes(chunk);
     }
     let rotation_deg = unsafe { ffi::av_display_rotation_get(matrix.as_ptr()) };
     // Normalize -0.0 to 0.0
@@ -857,12 +873,12 @@ pub(crate) fn parse_display_matrix(ptr: *const i32) -> DisplayMatrixInfo {
     } else {
         (false, false)
     };
-    DisplayMatrixInfo {
+    Some(DisplayMatrixInfo {
         matrix,
         rotation_deg,
         h_flip,
         v_flip,
-    }
+    })
 }
 
 /// Samples up to `max_packets` non-discard primary video packet PTS values and sorts them
@@ -913,22 +929,23 @@ pub fn classify_frame_rate_mode(
     }
 
     if sorted_pts.len() >= 3 {
-        let mut min_delta = i64::MAX;
-        let mut max_delta = 0_i64;
+        let mut min_delta = i128::MAX;
+        let mut max_delta = 0_i128;
         let mut delta_count = 0usize;
         for w in sorted_pts.windows(2) {
-            let d = w[1] - w[0];
-            if d > 0 {
+            if let Some(d) = i128::from(w[1]).checked_sub(i128::from(w[0]))
+                && d > 0
+            {
                 min_delta = min_delta.min(d);
                 max_delta = max_delta.max(d);
                 delta_count += 1;
             }
         }
         if delta_count >= 2 {
-            let spread = max_delta - min_delta;
+            let spread = max_delta.checked_sub(min_delta).unwrap_or(i128::MAX);
             // Tolerate <= 2 timebase ticks (e.g. 41ms/42ms alternation in 1000Hz MKV for 24fps)
             // and <= 5% relative jitter; anything larger is VFR.
-            if spread > 2 && i128::from(spread) * 20 > i128::from(min_delta) {
+            if spread > 2 && spread.checked_mul(20).is_none_or(|v| v > min_delta) {
                 return FrameRateMode::Variable;
             }
             return FrameRateMode::Constant;
@@ -962,6 +979,11 @@ fn probe_first_frame_side_data(
     let Ok(mut ictx) = AVFormatContextInput::open(c_path) else {
         return;
     };
+    for (idx, stream) in format_streams_mut(&mut ictx).iter_mut().enumerate() {
+        if idx != video_stream_index {
+            stream.set_discard(ffi::AVDISCARD_ALL);
+        }
+    }
     let mut dec_ctx = {
         let Some(stream) = format_streams(&ictx).get(video_stream_index) else {
             return;
@@ -986,12 +1008,15 @@ fn probe_first_frame_side_data(
         return;
     }
 
+    const MAX_TOTAL_PACKETS_READ: usize = 2048;
     let mut decoded_frame = None;
     let mut packets_sent = 0usize;
-    while packets_sent < 64 {
+    let mut total_packets_read = 0usize;
+    while packets_sent < 64 && total_packets_read < MAX_TOTAL_PACKETS_READ {
         let Ok(Some(pkt)) = ictx.read_packet() else {
             break;
         };
+        total_packets_read += 1;
         if pkt.stream_index as usize != video_stream_index {
             continue;
         }
@@ -1056,7 +1081,8 @@ fn probe_first_frame_side_data(
         && !sd.data.is_null()
         && sd.size >= 9 * std::mem::size_of::<i32>()
     {
-        *display_matrix = Some(parse_display_matrix(sd.data as *const i32));
+        let bytes = unsafe { slice::from_raw_parts(sd.data, sd.size) };
+        *display_matrix = parse_display_matrix(bytes);
     }
 }
 
@@ -1113,16 +1139,26 @@ fn parse_duration_tag_ns(tags: &BTreeMap<String, String>) -> Option<i64> {
         None => (sec_part, ""),
     };
     let s: i128 = s_str.parse().ok()?;
+    if h < 0 || m < 0 || s < 0 {
+        return None;
+    }
     let mut frac_ns: i128 = 0;
     let mut scale: i128 = 100_000_000;
     for b in frac_str.bytes().take(9) {
         if !b.is_ascii_digit() {
             break;
         }
-        frac_ns += i128::from(b - b'0') * scale;
+        let digit = i128::from(b - b'0');
+        frac_ns = frac_ns.checked_add(digit.checked_mul(scale)?)?;
         scale /= 10;
     }
-    let total = ((h * 3600 + m * 60 + s) * crate::decoder::NS_PER_SEC) + frac_ns;
+    let total_secs = h
+        .checked_mul(3600)?
+        .checked_add(m.checked_mul(60)?)?
+        .checked_add(s)?;
+    let total = total_secs
+        .checked_mul(crate::decoder::NS_PER_SEC)?
+        .checked_add(frac_ns)?;
     i64::try_from(total).ok()
 }
 
@@ -1393,8 +1429,10 @@ pub fn diff_media_info(a: &MediaInfo, b: &MediaInfo, opts: &DiffOptions) -> Medi
     );
     push_field(
         "container.overall_bit_rate".into(),
-        a.overall_bit_rate.map(|r| format!("{} kbps", (r + 500) / 1000)),
-        b.overall_bit_rate.map(|r| format!("{} kbps", (r + 500) / 1000)),
+        a.overall_bit_rate
+            .map(|r| format!("{} kbps", bps_to_kbps_rounded(r))),
+        b.overall_bit_rate
+            .map(|r| format!("{} kbps", bps_to_kbps_rounded(r))),
         false,
     );
 
@@ -2121,6 +2159,77 @@ mod tests {
         assert_eq!(
             classify_frame_rate_mode(&vfr, FrameCount::Unknown, false, None, None),
             FrameRateMode::Variable
+        );
+    }
+
+    #[test]
+    fn arithmetic_helpers_do_not_overflow_on_extreme_inputs() {
+        // 1. bps_to_kbps_rounded & Display for BitRate on i64::MAX / i64::MIN
+        assert_eq!(bps_to_kbps_rounded(0), 0);
+        assert_eq!(bps_to_kbps_rounded(499), 0);
+        assert_eq!(bps_to_kbps_rounded(500), 1);
+        assert_eq!(bps_to_kbps_rounded(i64::MAX), 9_223_372_036_854_776);
+        assert_eq!(bps_to_kbps_rounded(i64::MIN), -9_223_372_036_854_776);
+        assert_eq!(
+            BitRate::Exact { bps: i64::MAX }.to_string(),
+            "9223372036854776 kbps"
+        );
+        assert_eq!(
+            BitRate::FromTag {
+                bps: i64::MAX,
+                tag: "BPS".into()
+            }
+            .to_string(),
+            "9223372036854776 kbps (tag: BPS)"
+        );
+
+        // 2. parse_duration_tag_ns on valid and extreme/overflowing tag strings
+        let mut tags = BTreeMap::new();
+        tags.insert("DURATION".into(), "01:02:03.123456789".into());
+        assert_eq!(
+            parse_duration_tag_ns(&tags),
+            Some((3600 + 120 + 3) * 1_000_000_000 + 123_456_789)
+        );
+
+        for bad in [
+            format!("{}:00:00.000", i64::MAX),
+            format!("{}:00:00.000", i64::MIN),
+            format!("00:{}:00.000", i64::MAX),
+            format!("00:00:{}.999999999", i64::MAX),
+            "99999999999999999999999999999999999:00:00".to_string(),
+            "-1:00:00.500".to_string(),
+        ] {
+            let mut t = BTreeMap::new();
+            t.insert("DURATION-eng".into(), bad.clone());
+            assert_eq!(
+                parse_duration_tag_ns(&t),
+                None,
+                "expected None (no overflow panic) for extreme duration tag `{bad}`"
+            );
+        }
+
+        // 3. classify_frame_rate_mode on i64::MIN / i64::MAX PTS sequences
+        assert_eq!(
+            classify_frame_rate_mode(&[i64::MIN, 0, i64::MAX], FrameCount::Unknown, false, None, None),
+            FrameRateMode::Constant
+        );
+        assert_eq!(
+            classify_frame_rate_mode(
+                &[i64::MIN, i64::MIN + 10, i64::MAX],
+                FrameCount::Unknown,
+                false,
+                None,
+                None
+            ),
+            FrameRateMode::Variable
+        );
+        assert_eq!(
+            classify_frame_rate_mode(&[0, 10, i64::MAX], FrameCount::Unknown, false, None, None),
+            FrameRateMode::Variable
+        );
+        assert_eq!(
+            classify_frame_rate_mode(&[i64::MAX, i64::MIN, 0], FrameCount::Unknown, false, None, None),
+            FrameRateMode::Unknown
         );
     }
 }

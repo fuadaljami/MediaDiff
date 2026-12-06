@@ -4,11 +4,21 @@
 
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::Result;
 
 use crate::decoder::cache::DEFAULT_CACHE_MAX_BYTES;
 use crate::decoder::worker::{DecoderWorker, EpochResult, SeekTarget};
+
+/// Process-wide monotonic sync epoch counter (starting at 1, never resets) so swaps,
+/// reloads, and slot replacements cannot collide with in-flight worker replies.
+static NEXT_SYNC_EPOCH: AtomicU64 = AtomicU64::new(1);
+
+/// Allocates the next globally unique, strictly increasing non-zero sync epoch.
+pub fn next_sync_epoch() -> u64 {
+    NEXT_SYNC_EPOCH.fetch_add(1, Ordering::Relaxed)
+}
 
 /// Synchronization strategy pairing Stream A and Stream B.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -27,7 +37,6 @@ pub struct SyncCoordinator {
     stream_b: DecoderWorker,
     mode: SyncMode,
     frame_offset: i64,
-    next_epoch: u64,
     master_frame: Option<i64>,
     master_pts_ns: Option<i64>,
 }
@@ -67,7 +76,6 @@ impl SyncCoordinator {
             stream_b,
             mode: SyncMode::FrameIndex,
             frame_offset: 0,
-            next_epoch: 1,
             master_frame: Some(0),
             master_pts_ns: Some(0),
         }
@@ -137,9 +145,7 @@ impl SyncCoordinator {
     }
 
     fn alloc_epoch(&mut self) -> u64 {
-        let ep = self.next_epoch;
-        self.next_epoch += 1;
-        ep
+        next_sync_epoch()
     }
 
     /// Seeks Stream A to `master_frame` and pairs Stream B according to the current
@@ -344,7 +350,7 @@ impl SyncCoordinator {
             && cur.saturating_add(self.frame_offset) >= 0
         {
             let epoch = self.alloc_epoch();
-            self.master_frame = Some(cur + 1);
+            self.master_frame = Some(cur.saturating_add(1));
             self.stream_a.submit_advance(epoch);
             self.stream_b.submit_advance(epoch);
             return epoch;
@@ -391,6 +397,7 @@ mod tests {
                 seek_keyframe_pos: 0,
                 is_keyframe: i == 0,
                 packet_size: 100,
+                has_synthetic_pts: false,
             })
             .collect();
         let state = IndexState {
@@ -525,5 +532,24 @@ mod tests {
             panic!("expected Frame 12 on B with -2 offset");
         };
         assert_eq!(fb4.frame_index, 12);
+    }
+
+    #[test]
+    fn sync_epochs_are_globally_monotonic_across_coordinators() {
+        let path_a = corpus("fps_24.mp4");
+        let path_b = corpus("fps_25.mp4");
+        let mut coord1 = SyncCoordinator::open(&path_a, &path_b).unwrap();
+        let ep1 = coord1.seek_frame(0);
+        let ep2 = coord1.seek_frame(1);
+        assert!(ep2 > ep1);
+        drop(coord1);
+
+        // A freshly constructed coordinator must NEVER reset epoch numbering back to 1.
+        let mut coord2 = SyncCoordinator::open(&path_a, &path_b).unwrap();
+        let ep3 = coord2.seek_frame(0);
+        assert!(
+            ep3 > ep2,
+            "new SyncCoordinator epoch ({ep3}) must remain strictly greater than prior ({ep2})"
+        );
     }
 }

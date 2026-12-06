@@ -15,12 +15,20 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use rsmpeg::avformat::AVFormatContextInput;
 use rsmpeg::ffi;
 
 use crate::decoder::{format_streams_mut, path_to_cstring, pts_to_ns};
+
+/// Minimum wall-clock interval between progressive index snapshots after initial startup.
+const PROGRESSIVE_PUBLISH_INTERVAL: Duration = Duration::from_millis(150);
+/// Maximum wall-clock interval between progressive index snapshots on slow readers.
+const PROGRESSIVE_PUBLISH_MAX_INTERVAL: Duration = Duration::from_secs(2);
+/// Minimum new packet count required between progressive index snapshots after initial startup.
+const PROGRESSIVE_PUBLISH_MIN_PACKET_DELTA: usize = 256;
 
 /// Single indexed display-order frame entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,6 +50,8 @@ pub struct FrameIndexEntry {
     pub is_keyframe: bool,
     /// Compressed packet size in bytes.
     pub packet_size: usize,
+    /// `true` when both packet PTS and DTS were `AV_NOPTS_VALUE` and `pts` is a synthetic counter.
+    pub has_synthetic_pts: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -60,6 +70,7 @@ struct RawEntry {
     seek_keyframe_pos: i64,
     is_keyframe: bool,
     packet_size: usize,
+    has_synthetic_pts: bool,
 }
 
 /// Shared progressive index state protected by `Mutex + Condvar`.
@@ -170,7 +181,7 @@ impl BackgroundIndexer {
         path: PathBuf,
         video_stream_index: usize,
         time_base: ffi::AVRational,
-    ) -> Self {
+    ) -> Result<Self> {
         Self::spawn_with_pause(path, video_stream_index, time_base, false)
     }
 
@@ -181,7 +192,7 @@ impl BackgroundIndexer {
         video_stream_index: usize,
         time_base: ffi::AVRational,
         start_paused: bool,
-    ) -> Self {
+    ) -> Result<Self> {
         Self::spawn_with_options(path, video_stream_index, time_base, start_paused, None)
     }
 
@@ -193,7 +204,7 @@ impl BackgroundIndexer {
         time_base: ffi::AVRational,
         start_paused: bool,
         on_update: Option<Arc<dyn Fn() + Send + Sync>>,
-    ) -> Self {
+    ) -> Result<Self> {
         let state = Arc::new((
             Mutex::new(IndexState {
                 time_base,
@@ -215,36 +226,45 @@ impl BackgroundIndexer {
         let handle = thread::Builder::new()
             .name("mediadiff-indexer".into())
             .spawn(move || {
-                if let Err(e) = run_indexer(
-                    &path,
-                    video_stream_index,
-                    time_base,
-                    &state_bg,
-                    &cancel_bg,
-                    &pause_bg,
-                    on_update.as_deref(),
-                ) {
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    run_indexer(
+                        &path,
+                        video_stream_index,
+                        time_base,
+                        &state_bg,
+                        &cancel_bg,
+                        &pause_bg,
+                        on_update.as_deref(),
+                    )
+                }));
+                let err_msg = match outcome {
+                    Ok(Ok(())) => None,
+                    Ok(Err(e)) => Some(format!("{e:#}")),
+                    Err(payload) => Some(format!(
+                        "background indexer panicked: {}",
+                        panic_payload_to_string(payload)
+                    )),
+                };
+                if let Some(msg) = err_msg {
                     let (lock, cv) = &*state_bg;
-                    let mut st = lock.lock().unwrap();
-                    st.error = Some(format!("{e:#}"));
+                    let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    st.error = Some(msg);
                     st.is_complete = true;
                     st.safe_prefix_len = st.entries.len();
                     cv.notify_all();
                     drop(st);
-                    if let Some(cb) = on_update.as_deref() {
-                        cb();
-                    }
+                    invoke_on_update(on_update.as_deref());
                 }
             })
-            .expect("failed to spawn background indexer thread");
+            .context("failed to spawn background indexer thread")?;
 
-        Self {
+        Ok(Self {
             state,
             cancel,
             pause_gate,
             waiter_count: Arc::new(AtomicUsize::new(0)),
             handle: Some(handle),
-        }
+        })
     }
 
     /// Number of threads currently blocked inside the indexer Condvar wait.
@@ -254,13 +274,15 @@ impl BackgroundIndexer {
 
     /// Wakes all threads currently waiting on the indexer Condvar (e.g., when a newer seek arrives).
     pub fn notify_waiters(&self) {
+        let guard = self.state.0.lock().unwrap_or_else(|e| e.into_inner());
+        drop(guard);
         self.state.1.notify_all();
     }
 
     /// Pauses or resumes packet scanning on the indexer thread (deterministic test gate).
     pub fn set_paused(&self, paused: bool) {
         let (lock, cv) = &*self.pause_gate;
-        let mut p = lock.lock().unwrap();
+        let mut p = lock.lock().unwrap_or_else(|e| e.into_inner());
         *p = paused;
         if !paused {
             cv.notify_all();
@@ -272,9 +294,12 @@ impl BackgroundIndexer {
         self.cancel.store(true, Ordering::Release);
         {
             let (lock, cv) = &*self.pause_gate;
-            let mut p = lock.lock().unwrap();
+            let mut p = lock.lock().unwrap_or_else(|e| e.into_inner());
             *p = false;
             cv.notify_all();
+        }
+        {
+            let _guard = self.state.0.lock().unwrap_or_else(|e| e.into_inner());
         }
         self.state.1.notify_all();
     }
@@ -287,7 +312,7 @@ impl BackgroundIndexer {
         is_interrupted: impl Fn() -> bool,
     ) -> Result<WaitFrameOutcome> {
         let (lock, cv) = &*self.state;
-        let mut st = lock.lock().unwrap();
+        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
         loop {
             if is_interrupted() || self.cancel.load(Ordering::Acquire) {
                 return Ok(WaitFrameOutcome::Interrupted);
@@ -299,7 +324,7 @@ impl BackgroundIndexer {
                 break;
             }
             self.waiter_count.fetch_add(1, Ordering::Release);
-            st = cv.wait(st).unwrap();
+            st = cv.wait(st).unwrap_or_else(|e| e.into_inner());
             self.waiter_count.fetch_sub(1, Ordering::Release);
         }
         let limit = if st.is_complete {
@@ -342,7 +367,7 @@ impl BackgroundIndexer {
         is_interrupted: impl Fn() -> bool,
     ) -> Result<WaitFrameOutcome> {
         let (lock, cv) = &*self.state;
-        let mut st = lock.lock().unwrap();
+        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
         loop {
             if is_interrupted() || self.cancel.load(Ordering::Acquire) {
                 return Ok(WaitFrameOutcome::Interrupted);
@@ -355,7 +380,7 @@ impl BackgroundIndexer {
             if st.is_complete || have_past_target {
                 break;
             }
-            st = cv.wait(st).unwrap();
+            st = cv.wait(st).unwrap_or_else(|e| e.into_inner());
         }
         let idx = st.frame_at_pts_ns(target_pts_ns);
         let entry = idx.and_then(|i| st.entries.get(i).copied());
@@ -374,7 +399,7 @@ impl BackgroundIndexer {
         is_interrupted: impl Fn() -> bool,
     ) -> Result<WaitFrameOutcome> {
         let (lock, cv) = &*self.state;
-        let mut st = lock.lock().unwrap();
+        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
         loop {
             if is_interrupted() || self.cancel.load(Ordering::Acquire) {
                 return Ok(WaitFrameOutcome::Interrupted);
@@ -387,7 +412,7 @@ impl BackgroundIndexer {
             if st.is_complete || have_past_target {
                 break;
             }
-            st = cv.wait(st).unwrap();
+            st = cv.wait(st).unwrap_or_else(|e| e.into_inner());
         }
         let idx = st.nearest_frame_at_pts_ns(target_pts_ns);
         let entry = idx.and_then(|i| st.entries.get(i).copied());
@@ -413,9 +438,9 @@ impl BackgroundIndexer {
     /// Waits until the entire file has been indexed and returns a snapshot of all entries.
     pub fn wait_until_complete(&self) -> Result<Vec<FrameIndexEntry>> {
         let (lock, cv) = &*self.state;
-        let mut st = lock.lock().unwrap();
+        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
         while !st.is_complete && !self.cancel.load(Ordering::Acquire) {
-            st = cv.wait(st).unwrap();
+            st = cv.wait(st).unwrap_or_else(|e| e.into_inner());
         }
         if let Some(ref err) = st.error {
             anyhow::bail!("background indexer failed: {err}");
@@ -426,12 +451,12 @@ impl BackgroundIndexer {
     /// Returns the indexer's first display PTS once available (blocking until finalized).
     pub fn first_display_pts(&self) -> Result<Option<i64>> {
         let (lock, cv) = &*self.state;
-        let mut st = lock.lock().unwrap();
+        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
         while !st.is_complete
             && st.safe_prefix_len == 0
             && !self.cancel.load(Ordering::Acquire)
         {
-            st = cv.wait(st).unwrap();
+            st = cv.wait(st).unwrap_or_else(|e| e.into_inner());
         }
         if let Some(ref err) = st.error {
             anyhow::bail!("background indexer failed: {err}");
@@ -441,13 +466,13 @@ impl BackgroundIndexer {
 
     /// Returns current total known frame count and whether indexing is complete.
     pub fn progress(&self) -> (usize, bool) {
-        let st = self.state.0.lock().unwrap();
+        let st = self.state.0.lock().unwrap_or_else(|e| e.into_inner());
         (st.entries.len(), st.is_complete)
     }
 
     /// Returns the entry at `index` if already finalized, without blocking.
     pub fn try_get_entry(&self, index: usize) -> Option<FrameIndexEntry> {
-        let st = self.state.0.lock().unwrap();
+        let st = self.state.0.lock().unwrap_or_else(|e| e.into_inner());
         let limit = if st.is_complete {
             st.entries.len()
         } else {
@@ -462,7 +487,7 @@ impl BackgroundIndexer {
 
     /// Returns the end PTS (in normalized ns) once indexing is complete.
     pub fn end_pts_ns_if_complete(&self) -> Option<i64> {
-        let st = self.state.0.lock().unwrap();
+        let st = self.state.0.lock().unwrap_or_else(|e| e.into_inner());
         if st.is_complete {
             st.end_pts_ns()
         } else {
@@ -477,6 +502,22 @@ impl Drop for BackgroundIndexer {
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
         }
+    }
+}
+
+fn invoke_on_update(on_update: Option<&(dyn Fn() + Send + Sync)>) {
+    if let Some(cb) = on_update {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(cb));
+    }
+}
+
+fn panic_payload_to_string(payload: Box<dyn std::any::Any + Send>) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "unknown panic payload".to_string()
     }
 }
 
@@ -495,7 +536,7 @@ fn publish_snapshot(
     safe_pts_watermark: Option<i64>,
     is_complete: bool,
     state: &(Mutex<IndexState>, Condvar),
-) {
+) -> usize {
     let mut sorted = raw.to_vec();
     sorted.sort_by(|a, b| a.pts.cmp(&b.pts).then_with(|| a.decode_order.cmp(&b.decode_order)));
 
@@ -515,6 +556,7 @@ fn publish_snapshot(
                 seek_keyframe_pos: r.seek_keyframe_pos,
                 is_keyframe: r.is_keyframe,
                 packet_size: r.packet_size,
+                has_synthetic_pts: r.has_synthetic_pts,
             }
         })
         .collect();
@@ -527,15 +569,20 @@ fn publish_snapshot(
         0
     };
 
-    let (lock, cv) = state;
-    let mut st = lock.lock().unwrap();
-    st.entries = entries;
-    st.safe_prefix_len = safe_prefix_len;
-    if safe_prefix_len > 0 || is_complete {
-        st.first_display_pts = first_pts;
-    }
-    st.is_complete = is_complete;
-    cv.notify_all();
+    let old_entries = {
+        let (lock, cv) = state;
+        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let old = std::mem::replace(&mut st.entries, entries);
+        st.safe_prefix_len = safe_prefix_len;
+        if safe_prefix_len > 0 || is_complete {
+            st.first_display_pts = first_pts;
+        }
+        st.is_complete = is_complete;
+        cv.notify_all();
+        old
+    };
+    drop(old_entries);
+    safe_prefix_len
 }
 
 fn run_indexer(
@@ -549,12 +596,15 @@ fn run_indexer(
 ) -> Result<()> {
     {
         let (lock, cv) = pause_gate;
-        let mut paused = lock.lock().unwrap();
+        let mut paused = lock.lock().unwrap_or_else(|e| e.into_inner());
         while *paused && !cancel.load(Ordering::Acquire) {
-            paused = cv.wait(paused).unwrap();
+            paused = cv.wait(paused).unwrap_or_else(|e| e.into_inner());
         }
     }
     if cancel.load(Ordering::Acquire) {
+        let (lock, cv) = state;
+        let _st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        cv.notify_all();
         return Ok(());
     }
 
@@ -575,6 +625,8 @@ fn run_indexer(
     let mut decode_order: usize = 0;
     let mut keyframes_seen: usize = 0;
     let mut fallback_pts_counter: i64 = 0;
+    let mut last_publish_at: Option<Instant> = None;
+    let mut last_publish_len: usize = 0;
 
     loop {
         if cancel.load(Ordering::Acquire) {
@@ -591,14 +643,14 @@ fn run_indexer(
         let is_key = (flags & ffi::AV_PKT_FLAG_KEY) != 0;
         let is_discard = (flags & ffi::AV_PKT_FLAG_DISCARD) != 0;
 
-        let pkt_pts = if pkt.pts != ffi::AV_NOPTS_VALUE {
-            pkt.pts
+        let (pkt_pts, has_synthetic_pts) = if pkt.pts != ffi::AV_NOPTS_VALUE {
+            (pkt.pts, false)
         } else if pkt.dts != ffi::AV_NOPTS_VALUE {
-            pkt.dts
+            (pkt.dts, false)
         } else {
             let v = fallback_pts_counter;
             fallback_pts_counter += 1;
-            v
+            (v, true)
         };
         let pkt_dts = pkt.dts;
 
@@ -613,13 +665,26 @@ fn run_indexer(
             keyframes_seen += 1;
 
             // Publish progressive snapshot at GOP boundaries once >= 2 keyframes have passed
-            // so waiters on early frames can wake up before huge files finish indexing.
-            if keyframes_seen >= 2 && raw.len() >= 16 {
-                let watermark = prev_kf.map(|k| k.pts);
-                publish_snapshot(&raw, time_base, watermark, false, state);
-                if let Some(cb) = on_update {
-                    cb();
+            // so waiters on early frames can wake up promptly, while throttling subsequent
+            // updates to prevent O(N^2 log N) re-sorting and UI repaint storms on intra codecs.
+            let should_publish = match last_publish_at {
+                None => keyframes_seen >= 2 && raw.len() >= 16,
+                Some(prev) => {
+                    let elapsed = prev.elapsed();
+                    let packet_delta = raw.len().saturating_sub(last_publish_len);
+                    (packet_delta >= PROGRESSIVE_PUBLISH_MIN_PACKET_DELTA
+                        && elapsed >= PROGRESSIVE_PUBLISH_INTERVAL)
+                        || elapsed >= PROGRESSIVE_PUBLISH_MAX_INTERVAL
                 }
+            };
+            if should_publish {
+                let watermark = prev_kf.map(|k| k.pts);
+                let safe_prefix_len = publish_snapshot(&raw, time_base, watermark, false, state);
+                if safe_prefix_len > 0 {
+                    last_publish_at = Some(Instant::now());
+                    last_publish_len = raw.len();
+                }
+                invoke_on_update(on_update);
             }
         }
 
@@ -657,13 +722,16 @@ fn run_indexer(
             seek_keyframe_pos: chosen_kf.pos,
             is_keyframe: is_key,
             packet_size: pkt.size.max(0) as usize,
+            has_synthetic_pts,
         });
         decode_order += 1;
     }
 
-    publish_snapshot(&raw, time_base, None, true, state);
-    if let Some(cb) = on_update {
-        cb();
+    if cancel.load(Ordering::Acquire) {
+        return Ok(());
     }
+
+    let _ = publish_snapshot(&raw, time_base, None, true, state);
+    invoke_on_update(on_update);
     Ok(())
 }
