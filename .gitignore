@@ -1,4 +1,5 @@
 /target
+/dist/
 /vendor/
 /test_corpus/
 .cargo/config.toml
